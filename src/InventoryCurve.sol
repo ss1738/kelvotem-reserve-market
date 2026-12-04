@@ -16,8 +16,10 @@ library InventoryCurve {
 
     error InvalidParams();
 
-    /// `baseBips + slopeBips <= maxBips` means the spread never reaches the cap, whatever the
-    /// share or trade size, so the average-share pricing below is exact for every trade.
+    /// `baseBips + slopeBips <= maxBips` stops the cap from clipping the spread anywhere in the
+    /// valid share range (at equality the cap is only touched at a 100% share). That removes
+    /// clipping error from the average-share pricing below. Retained spreads and integer
+    /// rounding still make split and unsplit execution differ slightly.
     function validate(Params memory p) internal pure {
         if (p.baseBips > p.maxBips || p.maxBips >= BIPS || uint256(p.baseBips) + p.slopeBips > p.maxBips) {
             revert InvalidParams();
@@ -33,9 +35,9 @@ library InventoryCurve {
     /// The StataToken share a trade is priced at: the average of the share before and after
     /// it, with `value` the trade's size in USDC.
     /// Pricing is an average-share approximation. It is accurate when the trade does not cross
-    /// the spread cap. `validate` rules the cap out for parameters used by ReserveHook.
-    /// Parameters that skip `validate` can cross it, and then a large order is charged more
-    /// than the same input split into small orders, never less.
+    /// the spread cap. `validate` prevents clipping for the parameters ReserveHook accepts.
+    /// Parameters that skip `validate` can cross the cap, and in the pure-curve cases measured
+    /// in the tests a large order is then charged more than the same input split small.
     function tradeShareBips(uint256 stataValue, uint256 usdc, uint256 value, bool reserveBuysStata)
         internal
         pure

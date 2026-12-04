@@ -73,7 +73,8 @@ contract InventoryCurveTest is Test {
 
     /// Known limit, kept here so it is not a surprise later. `validate` forbids these parameters
     /// for the hook, but the library functions do not call it. Compares one trade priced at the
-    /// average share with the exact cost of the same trade made as 4000 tiny steps.
+    /// average share with a numerical path estimate: the mean spread over 4000 tiny steps.
+    /// The estimate has its own numerical error and is not checked against an analytical integral.
     function _capDiscrepancy(uint256 s0, uint256 s1) internal pure returns (uint256 single, uint256 path) {
         InventoryCurve.Params memory p = InventoryCurve.Params(10, 500, 100); // reaches the cap at an 18% share
         uint256 avg = (s0 + s1) / 2;
@@ -90,16 +91,16 @@ contract InventoryCurveTest is Test {
         // Share 10% to 50%: the average share (30%) is past the cap, but the path starts below it.
         (uint256 single, uint256 path) = _capDiscrepancy(1_000, 5_000);
         emit log_named_uint("10%->50% single x1e4 bips", single);
-        emit log_named_uint("10%->50% path   x1e4 bips", path);
+        emit log_named_uint("10%->50% path estimate x1e4 bips", path);
         assertEq(single, 1_000_000, "one trade is charged the cap, 100 bips");
-        assertGe(single, path, "the large order is never undercharged");
+        assertGe(single, path, "the large order is not undercharged in this case");
         assertApproxEqAbs(single - path, 40_000, 100, "about 4.0 bips overcharged");
 
         // Share 0% to 100%: the widest possible trade.
         (single, path) = _capDiscrepancy(0, 10_000);
         emit log_named_uint("0%->100% single x1e4 bips", single);
-        emit log_named_uint("0%->100% path   x1e4 bips", path);
-        assertGe(single, path, "the large order is never undercharged");
+        emit log_named_uint("0%->100% path estimate x1e4 bips", path);
+        assertGe(single, path, "the large order is not undercharged in this case");
         assertApproxEqAbs(single - path, 81_045, 100, "about 8.10 bips overcharged");
     }
 
