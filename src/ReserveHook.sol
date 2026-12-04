@@ -36,6 +36,7 @@ contract ReserveHook is BaseHook {
     error ExactOutputUnsupported();
     error AmountTooLarge();
     error TradeTooLarge();
+    error TradeExceedsHalfInventory();
     error InsufficientInventory();
     error ExposureExceeded();
     error NavDecreased();
@@ -82,7 +83,11 @@ contract ReserveHook is BaseHook {
         uint256 mid = reserveBuysStata
             ? IStataToken(stata).convertToAssets(amountIn)
             : IStataToken(stata).convertToShares(amountIn);
-        if ((reserveBuysStata ? mid : amountIn) > vault.maxTradeUsdc()) revert TradeTooLarge();
+        // Trade value in USDC. Each swap may use at most half of the pre-trade inventory value
+        // (tokens plus claims). This limits one pricing calculation, not the total across swaps.
+        uint256 tradeValue = reserveBuysStata ? mid : amountIn;
+        if (tradeValue > vault.maxTradeUsdc()) revert TradeTooLarge();
+        if (tradeValue * 2 > stataValue + usdcBefore) revert TradeExceedsHalfInventory();
 
         InventoryCurve.Params memory curve = InventoryCurve.Params(baseBips, slopeBips, maxBips);
         uint256 share =

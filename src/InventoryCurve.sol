@@ -6,6 +6,9 @@ pragma solidity ^0.8.26;
 /// inventory value is held in StataToken. The share is measured before the trade.
 library InventoryCurve {
     uint256 internal constant BIPS = 10_000;
+    /// Provisional limits. Measurements only cover this region, and they do not prove a bound.
+    uint256 internal constant MAX_BASE_BIPS = 10;
+    uint256 internal constant MAX_SLOPE_BIPS = 500;
 
     /// All values are in basis points of the traded amount.
     struct Params {
@@ -21,9 +24,10 @@ library InventoryCurve {
     /// clipping error from the average-share pricing below. Retained spreads and integer
     /// rounding still make split and unsplit execution differ slightly.
     function validate(Params memory p) internal pure {
-        if (p.baseBips > p.maxBips || p.maxBips >= BIPS || uint256(p.baseBips) + p.slopeBips > p.maxBips) {
-            revert InvalidParams();
-        }
+        if (
+            p.baseBips > p.maxBips || p.maxBips >= BIPS || uint256(p.baseBips) + p.slopeBips > p.maxBips
+                || p.baseBips > MAX_BASE_BIPS || p.slopeBips > MAX_SLOPE_BIPS
+        ) revert InvalidParams();
     }
 
     /// Share of inventory value held in StataToken, in basis points. Zero when empty.
