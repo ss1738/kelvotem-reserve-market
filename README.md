@@ -8,7 +8,8 @@ Scope of this prototype: Ethereum mainnet fork only, one pair (StataToken / USDC
 
 - `src/ReserveHook.sol`: a v4 hook with `beforeSwap`, `afterSwap` and `beforeSwapReturnDelta`. It takes the full exact-input amount through its before-swap delta and pays the output from the vault, so the pool needs no liquidity. `afterSwap` reverts if vault value fell or if StataToken exposure rose above the limit.
 - `src/InventoryCurve.sol`: a pure library. The price is the StataToken exchange rate less a spread between `baseBips` and `maxBips`. The spread when the reserve buys StataToken rises with its StataToken share. When the reserve sells StataToken it falls with that share.
-- `src/ReserveVault.sol`: holds the USDC and StataToken. Deposits are accepted only while the vault has no shares. LPs withdraw a proportional mix of both tokens. `redeemAvailable()` redeems StataToken through Aave up to `maxRedeem`. A guardian can pause trading. The owner sets exposure and trade-size limits.
+- `src/ReserveVault.sol`: holds the USDC and StataToken. Only the immutable `bootstrapFunder` (set in the constructor) can deposit, only while the vault has no shares, and never to the zero address. LPs withdraw a proportional mix of both tokens. `redeemAvailable()` redeems StataToken through Aave up to `maxRedeem`. A guardian can pause trading. The owner sets exposure and trade-size limits.
+- `src/ReserveRouter.sol`: the exact-input entry point for the pool. `swapExactInput(key, zeroForOne, amountIn, amountOutMinimum, recipient, deadline)` pays from `msg.sender`, so it cannot spend another account's approval, and sends the output to an explicit `recipient`. It reverts with `Expired` after the deadline, `TooLittleReceived` if the output is below `amountOutMinimum`, and `ZeroOutput` if the output is zero. The hook also rejects zero-output trades. ERC-20 tokens only.
 
 Swap input arrives at the vault as ERC-6909 claims on the PoolManager, because the swapper's tokens are not in the manager while the hook runs. `settleClaims()`, `withdraw()` and `redeemAvailable()` turn claims into tokens, and a swap that pays out of claims redeems them inline.
 
@@ -33,6 +34,8 @@ Fork tests pause and unpause the Aave USDC reserve by impersonating Aave's ACL a
 - A supplier sells StataToken for USDC while Aave redemption reverts.
 - After the reserve is unpaused, the vault redeems and its USDC goes up.
 - An LP withdraws a proportional mix of both tokens.
+- Only the bootstrap funder can deposit, only into an empty vault, and not to the zero address.
+- The router pays the recipient and charges the payer exactly. It reverts on insufficient output, an expired deadline, zero amount, zero recipient and zero output.
 - Vault value never decreases from trading alone, and the gain is at most the spread cap (fuzzed).
 - Unauthorised callbacks and admin calls revert. Paused vault, exposure limit, trade size limit, exact-output, wrong pool and empty inventory are rejected.
 - Curve spread is bounded and monotonic (fuzzed).
@@ -44,7 +47,8 @@ Fork tests pause and unpause the Aave USDC reserve by impersonating Aave's ACL a
 - One pair and one chain only. No multi-pool support.
 - Pricing uses the StataToken exchange rate only. There is no external oracle, no check that the Aave USDC reserve is healthy, and no handling of a USDC depeg.
 - Vault value is measured at the StataToken exchange rate, so unredeemable StataToken is counted at full value.
-- No deposits after the first one. The vault has no way to add liquidity without emptying it.
+- No deposits after the first one. The vault has no way to add liquidity without emptying it, and only the bootstrap funder can re-bootstrap it.
+- The router is not audited and has no multi-hop, permit or native ETH support.
 - LP shares are plain balances, not a transferable token. No withdrawal fee or queue.
 - The guardian and owner are single addresses with no timelock or multisig. The hook address is set once and cannot change.
 - The hook stores per-swap state in storage and relies on the PoolManager lock for isolation. Gas has not been optimised.

@@ -17,6 +17,7 @@ import {ImmutableState} from "@uniswap/v4-periphery/src/base/ImmutableState.sol"
 import {InventoryCurve} from "../src/InventoryCurve.sol";
 import {ReserveVault} from "../src/ReserveVault.sol";
 import {ReserveHook} from "../src/ReserveHook.sol";
+import {ReserveRouter} from "../src/ReserveRouter.sol";
 import {IStataToken} from "../src/interfaces/IStataToken.sol";
 
 interface IAddressesProvider {
@@ -59,6 +60,7 @@ contract ReserveMarketForkTest is Test {
     IPoolManager manager = IPoolManager(POOL_MANAGER);
     PoolSwapTest router;
     ReserveVault vault;
+    ReserveRouter prodRouter;
     ReserveHook hook;
     PoolKey key;
     address guardian = makeAddr("guardian");
@@ -68,7 +70,7 @@ contract ReserveMarketForkTest is Test {
 
     function setUp() public {
         require(USDC.code.length > 0, "run with --fork-url pointing at Ethereum mainnet");
-        vault = new ReserveVault(USDC, STATA, manager, address(this), guardian);
+        vault = new ReserveVault(USDC, STATA, manager, address(this), guardian, lp);
         address hookAddr = address(FLAGS | (uint160(0x4444) << 144));
         deployCodeTo(
             "ReserveHook.sol:ReserveHook",
@@ -81,6 +83,7 @@ contract ReserveMarketForkTest is Test {
         key = PoolKey(Currency.wrap(USDC), Currency.wrap(STATA), 0, 1, IHooks(hookAddr));
         manager.initialize(key, 79228162514264337593543950336);
         router = new PoolSwapTest(manager);
+        prodRouter = new ReserveRouter(manager);
 
         deal(USDC, lp, LP_DEPOSIT);
         vm.startPrank(lp);
@@ -95,6 +98,8 @@ contract ReserveMarketForkTest is Test {
         supplierShares = IStataDeposit(STATA).deposit(SUPPLY, supplier);
         ERC20(USDC).approve(address(router), type(uint256).max);
         ERC20(STATA).approve(address(router), type(uint256).max);
+        ERC20(USDC).approve(address(prodRouter), type(uint256).max);
+        ERC20(STATA).approve(address(prodRouter), type(uint256).max);
         vm.stopPrank();
     }
 
@@ -168,22 +173,94 @@ contract ReserveMarketForkTest is Test {
         assertEq(vault.totalShares(), 0);
     }
 
-    function test_depositOnlyWhenEmpty() public {
+    function test_depositRestrictedToFunderAndEmptyVault() public {
         address other = makeAddr("other");
         deal(USDC, other, 1_000e6);
         vm.startPrank(other);
         ERC20(USDC).approve(address(vault), type(uint256).max);
-        vm.expectRevert(ReserveVault.NotEmpty.selector);
+        vm.expectRevert(ReserveVault.Unauthorised.selector);
         vault.deposit(1_000e6, other);
         vm.stopPrank();
 
-        uint256 lpShares = vault.shares(lp);
+        // The funder cannot deposit again while shares exist.
+        deal(USDC, lp, 1_000e6);
         vm.prank(lp);
+        vm.expectRevert(ReserveVault.NotEmpty.selector);
+        vault.deposit(1_000e6, lp);
+
+        uint256 lpShares = vault.shares(lp);
+        vm.startPrank(lp);
         vault.withdraw(lpShares, lp);
 
-        vm.prank(other);
-        vault.deposit(1_000e6, other);
-        assertEq(vault.shares(other), 1_000e6);
+        // Even when empty, a stranger still cannot bootstrap, and shares cannot go to address(0).
+        vm.expectRevert(ReserveVault.ZeroAddress.selector);
+        vault.deposit(1_000e6, address(0));
+        vault.deposit(1_000e6, lp);
+        vm.stopPrank();
+        assertEq(vault.shares(lp), 1_000e6);
+
+        vm.expectRevert(ReserveVault.ZeroAddress.selector);
+        new ReserveVault(USDC, STATA, manager, address(this), guardian, address(0));
+    }
+
+    function test_routerSwapPaysRecipientAndChargesPayer() public {
+        address recipient = makeAddr("recipient");
+        uint256 amountIn = 10_000e6;
+        uint256 expected = _expectedOut(true, amountIn);
+        uint256 payerBefore = ERC20(STATA).balanceOf(supplier);
+
+        vm.prank(supplier);
+        uint256 out = prodRouter.swapExactInput(key, false, amountIn, expected, recipient, block.timestamp);
+
+        assertEq(out, expected);
+        assertEq(ERC20(USDC).balanceOf(recipient), expected);
+        assertEq(payerBefore - ERC20(STATA).balanceOf(supplier), amountIn);
+        assertEq(ERC20(USDC).balanceOf(address(prodRouter)) + ERC20(STATA).balanceOf(address(prodRouter)), 0);
+    }
+
+    function test_routerRevertsOnInsufficientOutput() public {
+        uint256 amountIn = 10_000e6;
+        uint256 expected = _expectedOut(true, amountIn);
+        uint256 stataBefore = ERC20(STATA).balanceOf(supplier);
+
+        vm.prank(supplier);
+        vm.expectRevert(abi.encodeWithSelector(ReserveRouter.TooLittleReceived.selector, expected, expected + 1));
+        prodRouter.swapExactInput(key, false, amountIn, expected + 1, supplier, block.timestamp);
+
+        assertEq(ERC20(STATA).balanceOf(supplier), stataBefore, "nothing was taken");
+        assertEq(vault.totalShares(), LP_DEPOSIT);
+        (uint256 usdcBal,) = vault.liquid();
+        assertEq(usdcBal, LP_DEPOSIT, "vault untouched");
+    }
+
+    function test_routerRejectsExpiredZeroAmountAndZeroRecipient() public {
+        uint256 now_ = block.timestamp;
+        vm.startPrank(supplier);
+        vm.expectRevert(ReserveRouter.Expired.selector);
+        prodRouter.swapExactInput(key, false, 1_000e6, 0, supplier, now_ - 1);
+        vm.expectRevert(ReserveRouter.ZeroAmount.selector);
+        prodRouter.swapExactInput(key, false, 0, 0, supplier, now_);
+        vm.expectRevert(ReserveRouter.ZeroRecipient.selector);
+        prodRouter.swapExactInput(key, false, 1_000e6, 0, address(0), now_);
+        vm.stopPrank();
+    }
+
+    function test_zeroOutputTradeReverts() public {
+        // 1 unit of USDC converts to 0 StataToken units, so the hook rejects it before any inventory check.
+        vm.prank(supplier);
+        vm.expectRevert(_wrapped(IHooks.beforeSwap.selector, ReserveHook.ZeroOutput.selector));
+        prodRouter.swapExactInput(key, true, 1, 0, supplier, block.timestamp);
+    }
+
+    function test_routerCannotSpendAnotherAccountsFunds() public {
+        // The payer is msg.sender, so an account with no balance cannot trade with the supplier's approval.
+        address thief = makeAddr("thief");
+        vm.prank(thief);
+        vm.expectRevert();
+        prodRouter.swapExactInput(key, false, 10_000e6, 0, thief, block.timestamp);
+        vm.prank(address(manager));
+        vm.expectRevert();
+        prodRouter.unlockCallback("");
     }
 
     function testFuzz_navNeverDecreasesFromTrading(uint256 amount, bool reserveBuysStata) public {

@@ -39,6 +39,7 @@ contract ReserveHook is BaseHook {
     error InsufficientInventory();
     error ExposureExceeded();
     error NavDecreased();
+    error ZeroOutput();
 
     constructor(
         IPoolManager manager,
@@ -85,6 +86,7 @@ contract ReserveHook is BaseHook {
 
         InventoryCurve.Params memory curve = InventoryCurve.Params(baseBips, slopeBips, maxBips);
         uint256 amountOut = InventoryCurve.applySpread(mid, InventoryCurve.spreadBips(curve, share, reserveBuysStata));
+        if (amountOut == 0) revert ZeroOutput();
         (uint256 usdcTotal, uint256 stataTotal) = vault.inventory();
         if (amountOut > (reserveBuysStata ? usdcTotal : stataTotal)) revert InsufficientInventory();
 

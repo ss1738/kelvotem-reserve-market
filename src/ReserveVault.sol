@@ -20,6 +20,8 @@ contract ReserveVault is IUnlockCallback, ReentrancyGuard {
     address public immutable usdc;
     address public immutable stata;
     IPoolManager public immutable poolManager;
+    /// The only address that may make the first deposit, which sets the share price.
+    address public immutable bootstrapFunder;
 
     address public owner;
     address public guardian;
@@ -40,6 +42,7 @@ contract ReserveVault is IUnlockCallback, ReentrancyGuard {
 
     error Unauthorised();
     error NotEmpty();
+    error ZeroAddress();
     error ZeroAmount();
     error HookAlreadySet();
     error InvalidLimit();
@@ -49,7 +52,16 @@ contract ReserveVault is IUnlockCallback, ReentrancyGuard {
         _;
     }
 
-    constructor(address usdc_, address stata_, IPoolManager manager_, address owner_, address guardian_) {
+    constructor(
+        address usdc_,
+        address stata_,
+        IPoolManager manager_,
+        address owner_,
+        address guardian_,
+        address bootstrapFunder_
+    ) {
+        if (bootstrapFunder_ == address(0)) revert ZeroAddress();
+        bootstrapFunder = bootstrapFunder_;
         usdc = usdc_;
         stata = stata_;
         poolManager = manager_;
@@ -83,8 +95,11 @@ contract ReserveVault is IUnlockCallback, ReentrancyGuard {
 
     // Liquidity providers
 
-    /// Accepts USDC only while there are no shares, so the first deposit sets the share price.
+    /// Accepts USDC only from the bootstrap funder and only while there are no shares, so a
+    /// stranger cannot set the share price or hold shares of an empty vault.
     function deposit(uint256 amount, address receiver) external nonReentrant {
+        if (msg.sender != bootstrapFunder) revert Unauthorised();
+        if (receiver == address(0)) revert ZeroAddress();
         if (totalShares != 0) revert NotEmpty();
         if (amount == 0) revert ZeroAmount();
         ERC20(usdc).safeTransferFrom(msg.sender, address(this), amount);
