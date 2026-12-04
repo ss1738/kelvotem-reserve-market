@@ -1,11 +1,22 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.26;
 
-/// Prices StataToken against USDC from the reserve's side. The reserve quotes the mid
-/// price (the StataToken exchange rate) less a spread that depends on how much of its
-/// inventory value is held in StataToken. The share is measured before the trade.
+import {FixedPointMathLib} from "solmate/src/utils/FixedPointMathLib.sol";
+
+/// Prices StataToken against USDC from the reserve's side. The reserve quotes the mid price
+/// (the StataToken exchange rate) less a spread that is charged on every unit of the trade at
+/// the inventory level that unit moves the reserve to. The cost of a trade is the integral of
+/// that marginal spread over the trade.
+///
+/// The inventory level is the value of the asset the reserve is receiving, divided by `capital`,
+/// a quantity that trading does not change (ReserveHook passes the vault's LP share total). The
+/// reserve receives the whole input, so the level moves by exactly the input. Because the level
+/// does not depend on the spread, the integral has an exact closed form, and a trade priced in
+/// one swap costs the same, up to integer rounding, as the same input split into several.
 library InventoryCurve {
     uint256 internal constant BIPS = 10_000;
+    uint256 internal constant WAD = 1e18;
+    uint256 private constant BIPS_TO_WAD = 1e14;
     /// Provisional limits. Measurements only cover this region, and they do not prove a bound.
     uint256 internal constant MAX_BASE_BIPS = 10;
     uint256 internal constant MAX_SLOPE_BIPS = 500;
@@ -19,53 +30,67 @@ library InventoryCurve {
 
     error InvalidParams();
 
-    /// `baseBips + slopeBips <= maxBips` stops the cap from clipping the spread anywhere in the
-    /// valid share range (at equality the cap is only touched at a 100% share). That removes
-    /// clipping error from the average-share pricing below. Retained spreads and integer
-    /// rounding still make split and unsplit execution differ slightly.
     function validate(Params memory p) internal pure {
-        if (
-            p.baseBips > p.maxBips || p.maxBips >= BIPS || uint256(p.baseBips) + p.slopeBips > p.maxBips
-                || p.baseBips > MAX_BASE_BIPS || p.slopeBips > MAX_SLOPE_BIPS
-        ) revert InvalidParams();
+        if (p.baseBips > p.maxBips || p.maxBips >= BIPS || p.baseBips > MAX_BASE_BIPS || p.slopeBips > MAX_SLOPE_BIPS) {
+            revert InvalidParams();
+        }
     }
 
     /// Share of inventory value held in StataToken, in basis points. Zero when empty.
+    /// Used for the exposure limit, not for pricing.
     function stataShareBips(uint256 stataValue, uint256 usdc) internal pure returns (uint256) {
         uint256 total = stataValue + usdc;
         return total == 0 ? 0 : stataValue * BIPS / total;
     }
 
-    /// The StataToken share a trade is priced at: the average of the share before and after
-    /// it, with `value` the trade's size in USDC.
-    /// Pricing is an average-share approximation. It is accurate when the trade does not cross
-    /// the spread cap. `validate` prevents clipping for the parameters ReserveHook accepts.
-    /// Parameters that skip `validate` can cross the cap, and in the pure-curve cases measured
-    /// in the tests a large order is then charged more than the same input split small.
-    function tradeShareBips(uint256 stataValue, uint256 usdc, uint256 value, bool reserveBuysStata)
+    /// Marginal spread as a WAD fraction at inventory level `g` (WAD, levels above 1 count as 1):
+    /// `base + slope * g`, capped at `max`. It always lies between `base` and `max`.
+    function marginalSpreadWad(Params memory p, uint256 g) internal pure returns (uint256 s) {
+        uint256 c = g >= WAD ? WAD : g;
+        s = uint256(p.baseBips) * BIPS_TO_WAD + uint256(p.slopeBips) * BIPS_TO_WAD * c / WAD;
+        uint256 cap = uint256(p.maxBips) * BIPS_TO_WAD;
+        if (s > cap) s = cap;
+    }
+
+    /// Spread cost in USDC units of a trade of `value` (USDC), never less than the exact integral
+    /// of the marginal spread rounded up to a whole unit. `inventory` is the value of the asset
+    /// the reserve receives, held before the trade: the StataToken value when the reserve buys
+    /// StataToken, the USDC amount when it sells it. That inventory rises by exactly `value`
+    /// during the trade, so the inventory level moves from `inventory / capital` by
+    /// `value / capital`, and the cost is the integral of `marginalSpreadWad` over that move.
+    /// The integral is closed-form: the spread rises linearly from `base` and stays flat once it
+    /// reaches the cap or level 1. Every division inside rounds up when it is inexact, so no
+    /// fractional area is lost, and an exact result is not rounded up. The result can exceed the
+    /// exact integral by up to one extra unit.
+    function spreadCost(Params memory p, uint256 inventory, uint256 capital, uint256 value)
         internal
         pure
         returns (uint256)
     {
-        uint256 total = stataValue + usdc;
-        if (total == 0) return 0;
-        uint256 afterValue = reserveBuysStata ? stataValue + value : (value >= stataValue ? 0 : stataValue - value);
-        uint256 afterShare = afterValue >= total ? BIPS : afterValue * BIPS / total;
-        return (stataValue * BIPS / total + afterShare) / 2;
+        uint256 g0 = FixedPointMathLib.mulDivUp(inventory, WAD, capital);
+        uint256 g1 = g0 + FixedPointMathLib.mulDivUp(value, WAD, capital);
+        return FixedPointMathLib.mulDivUp(capital, _integral(p, g0, g1), WAD);
     }
 
-    /// Spread charged on a trade. When the reserve buys StataToken it rises with the
-    /// StataToken share. When the reserve sells StataToken it falls with that share.
-    /// The result always lies between `baseBips` and `maxBips`.
-    function spreadBips(Params memory p, uint256 shareBips, bool reserveBuysStata) internal pure returns (uint256 s) {
-        if (shareBips > BIPS) shareBips = BIPS;
-        uint256 skew = reserveBuysStata ? shareBips : BIPS - shareBips;
-        s = p.baseBips + uint256(p.slopeBips) * skew / BIPS;
-        if (s > p.maxBips) s = p.maxBips;
-    }
+    /// Integral of the marginal spread over levels g0 to g1 (WAD in, WAD out), rounded up.
+    function _integral(Params memory p, uint256 g0, uint256 g1) private pure returns (uint256 area) {
+        uint256 a = uint256(p.baseBips) * BIPS_TO_WAD;
+        uint256 b = uint256(p.slopeBips) * BIPS_TO_WAD;
+        uint256 cap = uint256(p.maxBips) * BIPS_TO_WAD;
+        // The slope stops at level `knee`: where the spread reaches the cap, or level 1.
+        uint256 knee = b == 0 ? WAD : FixedPointMathLib.mulDivUp(cap - a, WAD, b);
+        if (knee > WAD) knee = WAD;
 
-    /// The amount the reserve pays out for a mid-price amount, after the spread.
-    function applySpread(uint256 midAmount, uint256 spread) internal pure returns (uint256) {
-        return midAmount * (BIPS - spread) / BIPS;
+        if (g0 < knee) {
+            uint256 hi = g1 < knee ? g1 : knee;
+            uint256 d = hi - g0;
+            uint256 sq = FixedPointMathLib.mulDivUp(d, hi + g0, WAD); // hi^2 - g0^2
+            area = FixedPointMathLib.mulDivUp(a, d, WAD) + FixedPointMathLib.mulDivUp(b, sq, 2 * WAD);
+        }
+        uint256 lo = g0 > knee ? g0 : knee;
+        if (g1 > lo) {
+            uint256 flat = a + FixedPointMathLib.mulDivUp(b, knee, WAD);
+            area += FixedPointMathLib.mulDivUp(flat, g1 - lo, WAD);
+        }
     }
 }

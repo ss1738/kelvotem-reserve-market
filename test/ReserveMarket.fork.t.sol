@@ -3,6 +3,7 @@ pragma solidity ^0.8.26;
 
 import {Test} from "forge-std/Test.sol";
 import {ERC20} from "solmate/src/tokens/ERC20.sol";
+import {FixedPointMathLib} from "solmate/src/utils/FixedPointMathLib.sol";
 import {Hooks} from "@uniswap/v4-core/src/libraries/Hooks.sol";
 import {TickMath} from "@uniswap/v4-core/src/libraries/TickMath.sol";
 import {CustomRevert} from "@uniswap/v4-core/src/libraries/CustomRevert.sol";
@@ -274,7 +275,7 @@ contract ReserveMarketForkTest is Test {
         vm.revertToState(snap);
     }
 
-    function test_largeSaleGetsNoMoreThanSplitSales() public {
+    function test_largeSaleMatchesSplitSales() public {
         uint256 total = 80_000e6;
         uint256 large = _usdcForSales(total, 1);
         uint256 split4 = _usdcForSales(total, 4);
@@ -283,23 +284,22 @@ contract ReserveMarketForkTest is Test {
         emit log_named_uint("split x4", split4);
         emit log_named_uint("split x16", split16);
 
-        // Within rounding and the small drift of vault value from earlier spreads: 0.5 bip of the trade.
-        uint256 tolerance = large / 20_000;
-        assertLe(large, split4 + tolerance, "large order cheaper than 4 splits");
-        assertLe(large, split16 + tolerance, "large order cheaper than 16 splits");
-        assertLe(split16, large + tolerance, "splitting is not meaningfully dearer either");
+        // Each part rounds three times (conversion down, cost up, scaled cost up): at most three units per part.
+        assertGe(large, split4, "the large order is not paid less than the splits");
+        assertGe(large, split16, "the large order is not paid less than the splits");
+        assertLe(large - split4, 3 * 4, "within three units per part (4 parts)");
+        assertLe(large - split16, 3 * 16, "within three units per part (16 parts)");
     }
 
-    function test_largePurchaseGetsNoMoreThanSplitPurchases() public {
+    function test_largePurchaseMatchesSplitPurchases() public {
         _sell(80_000e6);
         uint256 total = 40_000e6;
         uint256 large = _stataForPurchases(total, 1);
         uint256 split8 = _stataForPurchases(total, 8);
         emit log_named_uint("large", large);
         emit log_named_uint("split x8", split8);
-        uint256 tolerance = large / 20_000;
-        assertLe(large, split8 + tolerance, "large order cheaper than splits");
-        assertLe(split8, large + tolerance, "splitting is not meaningfully dearer either");
+        assertGe(large, split8, "the large order is not paid less than the splits");
+        assertLe(large - split8, 3 * 8, "within three units per part (8 parts)");
     }
 
     function _stataForPurchases(uint256 totalUsdc, uint256 parts) internal returns (uint256 received) {
@@ -410,18 +410,21 @@ contract ReserveMarketForkTest is Test {
         return PoolSwapTest.TestSettings({takeClaims: false, settleUsingBurn: false});
     }
 
-    /// The payout the curve gives for the vault's current inventory.
+    /// The payout the curve gives for the vault's current inventory, mirroring the hook.
     function _expectedOut(bool reserveBuysStata, uint256 amountIn) internal view returns (uint256) {
         (uint256 usdcTotal, uint256 stataTotal) = vault.inventory();
         uint256 stataValue = IStataToken(STATA).convertToAssets(stataTotal);
         uint256 mid = reserveBuysStata
             ? IStataToken(STATA).convertToAssets(amountIn)
             : IStataToken(STATA).convertToShares(amountIn);
-        // The trade is priced at the average share before and after it.
-        uint256 share =
-            InventoryCurve.tradeShareBips(stataValue, usdcTotal, reserveBuysStata ? mid : amountIn, reserveBuysStata);
-        uint256 spread = InventoryCurve.spreadBips(InventoryCurve.Params(BASE, SLOPE, MAX), share, reserveBuysStata);
-        return InventoryCurve.applySpread(mid, spread);
+        uint256 tradeValue = reserveBuysStata ? mid : amountIn;
+        uint256 cost = InventoryCurve.spreadCost(
+            InventoryCurve.Params(BASE, SLOPE, MAX),
+            reserveBuysStata ? stataValue : usdcTotal,
+            vault.totalShares(),
+            tradeValue
+        );
+        return mid - FixedPointMathLib.mulDivUp(mid, cost, tradeValue);
     }
 
     /// Pauses the Aave USDC reserve, which stops StataToken redemptions, as Aave's emergency admin would.

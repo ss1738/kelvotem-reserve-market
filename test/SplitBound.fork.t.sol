@@ -17,11 +17,13 @@ import {IStataToken} from "../src/interfaces/IStataToken.sol";
 
 /// Measures how far one large sale or purchase differs from the same total input split into
 /// several swaps, inside the provisional limits (base <= 10, slope <= 500, trade <= 50% of
-/// inventory value). Results are the maximum observed discrepancy in the tested scenarios.
-/// They are not a guaranteed bound. Run with `forge test --fork-url $ETH_RPC_URL`.
+/// inventory value), including caps that the spread reaches. Results are the maximum observed
+/// discrepancy in the tested scenarios. They are not a guaranteed bound.
+/// Run with `forge test --fork-url $ETH_RPC_URL`.
 ///
-/// Gap unit: (split output - single output) * 1e6 / single output, so 100 means 0.01 bip.
-/// A positive gap means the split paid more, so the single large order was underpaid.
+/// Gap unit: output units, split minus single (6 decimals). A positive gap means the split paid more.
+/// Each swap rounds three times (token conversion down, spread cost up, cost scaled to output units up),
+/// so a split into N parts is compared against three units per part.
 contract SplitBoundForkTest is Test {
     address constant USDC = 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48;
     address constant STATA = 0xD4fa2D31b7968E448877f69A96DE69f5de8cD23E;
@@ -29,10 +31,8 @@ contract SplitBoundForkTest is Test {
     uint160 constant FLAGS = Hooks.BEFORE_SWAP_FLAG | Hooks.AFTER_SWAP_FLAG | Hooks.BEFORE_SWAP_RETURNS_DELTA_FLAG;
     uint256 constant RESERVE = 100_000e6;
     uint256 constant TINY = 10_001;
-    // Observed maxima were +303, -57 and, for tiny trades, -5184 (units of 0.01 bip).
-    int256 constant MAX_POSITIVE_GAP = 350;
-    int256 constant MAX_NEGATIVE_GAP = -100;
-    int256 constant MAX_TINY_NEGATIVE_GAP = -6_000;
+    // Allowed excess over three units per part. Set from the measured maximum plus a margin.
+    uint256 constant ALLOWED_EXCESS_UNITS = 3; // measured maximum excess: 0
     uint160 constant SQRT_PRICE_1_1 = 79228162514264337593543950336;
 
     struct Cfg {
@@ -54,6 +54,8 @@ contract SplitBoundForkTest is Test {
     int256[2] public worstNeg;
     string[2] public worstPosAt;
     string[2] public worstNegAt;
+    int256[2] public worstExcess; // largest |gap| - 3 * parts
+    string[2] public worstExcessAt;
     uint256 public cases;
 
     function setUp() public {
@@ -90,41 +92,50 @@ contract SplitBoundForkTest is Test {
     function _grid(bool sells, uint256 seedPct) internal {
         uint16[2] memory bases = [uint16(0), 10];
         uint16[4] memory slopes = [uint16(0), 100, 250, 500];
-        for (uint256 b; b < 2; ++b) {
-            for (uint256 s; s < 4; ++s) {
-                Cfg memory cfg = Cfg(bases[b], slopes[s], bases[b] + slopes[s]);
-                _market(cfg, seedPct);
-                (uint256 tiny, uint256 mid, uint256 max) = _amounts(sells);
-                string memory tag = string.concat(
-                    sells ? "sell" : "buy",
-                    " seed",
-                    vm.toString(seedPct),
-                    " base",
-                    vm.toString(cfg.base),
-                    " slope",
-                    vm.toString(cfg.slope)
-                );
-                _compare(tiny, sells, string.concat(tag, " tiny"), true);
-                _compare(mid, sells, string.concat(tag, " 40%cap"), false);
-                _compare(max, sells, string.concat(tag, " max"), false);
+        for (uint256 c; c < 2; ++c) {
+            for (uint256 b; b < 2; ++b) {
+                for (uint256 s; s < 4; ++s) {
+                    // c = 0: the spread never reaches the cap. c = 1: the cap is a third of the way up the slope.
+                    Cfg memory cfg = Cfg(bases[b], slopes[s], bases[b] + (c == 0 ? slopes[s] : slopes[s] / 3));
+                    _market(cfg, seedPct);
+                    (uint256 tiny, uint256 mid, uint256 max) = _amounts(sells);
+                    string memory tag = _tag(cfg, sells, seedPct);
+                    _compare(tiny, sells, string.concat(tag, " tiny"), true);
+                    _compare(mid, sells, string.concat(tag, " 40%cap"), false);
+                    _compare(max, sells, string.concat(tag, " max"), false);
+                }
             }
         }
+        emit log_named_uint("fork block", block.number);
         emit log_named_uint("cases (single vs split comparisons)", cases);
-        emit log_named_int("largest positive gap x1e6 (split paid more)", worstPos[0]);
+        emit log_named_int("largest positive gap, units (split paid more)", worstPos[0]);
         emit log_named_string("  at", worstPosAt[0]);
-        emit log_named_int("largest negative gap x1e6 (single paid more)", worstNeg[0]);
+        emit log_named_int("largest negative gap, units (single paid more)", worstNeg[0]);
         emit log_named_string("  at", worstNegAt[0]);
-        emit log_named_int("tiny: largest positive", worstPos[1]);
-        emit log_named_string("  at", worstPosAt[1]);
-        emit log_named_int("tiny: largest negative", worstNeg[1]);
-        emit log_named_string("  at", worstNegAt[1]);
+        emit log_named_int("largest |gap| minus 3 * parts", worstExcess[0]);
+        emit log_named_string("  at", worstExcessAt[0]);
+        emit log_named_int("tiny: largest positive gap", worstPos[1]);
+        emit log_named_int("tiny: largest negative gap", worstNeg[1]);
+        emit log_named_int("tiny: largest |gap| minus 3 * parts", worstExcess[1]);
+        emit log_named_string("  at", worstExcessAt[1]);
 
-        // Regression bounds: the largest values seen on the fork when written, plus a margin for
-        // exchange-rate drift. They are not a proof or a guaranteed bound.
-        assertLe(worstPos[0], MAX_POSITIVE_GAP, "split paid more than recorded");
-        assertGe(worstNeg[0], MAX_NEGATIVE_GAP, "single paid more than recorded");
-        assertLe(worstPos[1], MAX_POSITIVE_GAP, "tiny: split paid more than recorded");
-        assertGe(worstNeg[1], MAX_TINY_NEGATIVE_GAP, "tiny: single paid more than recorded");
+        // Regression bound, not a proof: |gap| must stay within three units per part plus the allowance.
+        assertLe(worstExcess[0], int256(ALLOWED_EXCESS_UNITS), "normal sizes: split and single differ too much");
+        assertLe(worstExcess[1], int256(ALLOWED_EXCESS_UNITS), "tiny sizes: split and single differ too much");
+    }
+
+    function _tag(Cfg memory cfg, bool sells, uint256 seedPct) internal pure returns (string memory) {
+        return string.concat(
+            sells ? "sell" : "buy",
+            " seed",
+            vm.toString(seedPct),
+            " base",
+            vm.toString(cfg.base),
+            " slope",
+            vm.toString(cfg.slope),
+            " cap",
+            vm.toString(cfg.max)
+        );
     }
 
     function _compare(uint256 total, bool sells, string memory tag, bool tiny) internal {
@@ -138,14 +149,19 @@ contract SplitBoundForkTest is Test {
             }
             assertEq(sum, total, "partition must have exactly equal total input");
             uint256 split = _out(p, sells);
-            int256 gap = (int256(split) - int256(one)) * 1e6 / int256(one);
+            int256 gap = int256(split) - int256(one);
             string memory at = string.concat(tag, " parts", vm.toString(p.length), " total", vm.toString(total));
-            _track(gap, tiny ? 1 : 0, at);
+            _track(gap, p.length, tiny ? 1 : 0, at);
         }
     }
 
-    function _track(int256 gap, uint256 i, string memory at) internal {
+    function _track(int256 gap, uint256 parts, uint256 i, string memory at) internal {
         ++cases;
+        int256 excess = (gap < 0 ? -gap : gap) - int256(3 * parts);
+        if (excess > worstExcess[i]) {
+            worstExcess[i] = excess;
+            worstExcessAt[i] = at;
+        }
         if (gap > worstPos[i]) {
             worstPos[i] = gap;
             worstPosAt[i] = at;
@@ -162,12 +178,13 @@ contract SplitBoundForkTest is Test {
         this.validate(InventoryCurve.Params(0, 0, 0));
         this.validate(InventoryCurve.Params(10, 500, 510)); // every limit exactly at its edge
         this.validate(InventoryCurve.Params(10, 500, 9_999));
+        this.validate(InventoryCurve.Params(10, 500, 509)); // a cap below base + slope is priced exactly, so it is allowed
         vm.expectRevert(InventoryCurve.InvalidParams.selector);
         this.validate(InventoryCurve.Params(11, 0, 11)); // base one above the limit
         vm.expectRevert(InventoryCurve.InvalidParams.selector);
         this.validate(InventoryCurve.Params(10, 501, 600)); // slope one above the limit
         vm.expectRevert(InventoryCurve.InvalidParams.selector);
-        this.validate(InventoryCurve.Params(10, 500, 509)); // base + slope one above max
+        this.validate(InventoryCurve.Params(10, 500, 9)); // max below base
         vm.expectRevert(InventoryCurve.InvalidParams.selector);
         this.validate(InventoryCurve.Params(0, 0, 10_000)); // max must stay below 100%
     }

@@ -10,6 +10,7 @@ import {BalanceDelta} from "@uniswap/v4-core/src/types/BalanceDelta.sol";
 import {BeforeSwapDelta, toBeforeSwapDelta} from "@uniswap/v4-core/src/types/BeforeSwapDelta.sol";
 import {SwapParams} from "@uniswap/v4-core/src/types/PoolOperation.sol";
 import {BaseHook} from "@uniswap/v4-hooks/base/BaseHook.sol";
+import {FixedPointMathLib} from "solmate/src/utils/FixedPointMathLib.sol";
 import {InventoryCurve} from "./InventoryCurve.sol";
 import {ReserveVault} from "./ReserveVault.sol";
 import {IStataToken} from "./interfaces/IStataToken.sol";
@@ -89,10 +90,19 @@ contract ReserveHook is BaseHook {
         if (tradeValue > vault.maxTradeUsdc()) revert TradeTooLarge();
         if (tradeValue * 2 > stataValue + usdcBefore) revert TradeExceedsHalfInventory();
 
-        InventoryCurve.Params memory curve = InventoryCurve.Params(baseBips, slopeBips, maxBips);
-        uint256 share =
-            InventoryCurve.tradeShareBips(stataValue, usdcBefore, reserveBuysStata ? mid : amountIn, reserveBuysStata);
-        uint256 amountOut = InventoryCurve.applySpread(mid, InventoryCurve.spreadBips(curve, share, reserveBuysStata));
+        // The spread is the integral of the marginal spread over this trade, measured against LP
+        // capital. Trading leaves LP capital unchanged, so splitting an order cannot change its cost.
+        uint256 capital = vault.totalShares();
+        if (capital == 0) revert InsufficientInventory();
+        // The level is the inventory of the asset the reserve receives, which rises by the whole input.
+        uint256 cost = InventoryCurve.spreadCost(
+            InventoryCurve.Params(baseBips, slopeBips, maxBips),
+            reserveBuysStata ? stataValue : usdcBefore,
+            capital,
+            tradeValue
+        );
+        // `mid` is in output units and `cost` in USDC, so scale the cost by mid / tradeValue.
+        uint256 amountOut = mid - FixedPointMathLib.mulDivUp(mid, cost, tradeValue);
         if (amountOut == 0) revert ZeroOutput();
         (uint256 usdcTotal, uint256 stataTotal) = vault.inventory();
         if (amountOut > (reserveBuysStata ? usdcTotal : stataTotal)) revert InsufficientInventory();
