@@ -29,6 +29,30 @@ The fork tests fail in `setUp` with a clear message if the fork is missing. The 
 
 Fork tests pause and unpause the Aave USDC reserve by impersonating Aave's ACL admin. This only changes the local fork.
 
+## Deploy and simulate on a local fork
+
+`script/ReserveMarket.s.sol` mines a salt so the hook address carries the flag bits for `beforeSwap`, `afterSwap` and `beforeSwapReturnDelta` (`HookMiner`), then deploys `ReserveVault`, `ReserveHook` and `ReserveRouter` against the live Ethereum PoolManager, USDC and Aave USDC StataToken, and initialises the pool. Neither command needs a private key. Do not use `--broadcast` against a mainnet RPC: this is an unaudited prototype.
+
+Run the whole cycle in-process on a fork (bootstrap deposit, a swap that sells StataToken for USDC, redemption of the vault's StataToken through Aave, a full LP withdrawal). Nothing is broadcast:
+
+```
+export ETH_RPC_URL=https://ethereum-rpc.publicnode.com
+forge script script/ReserveMarket.s.sol --sig "simulate()" --fork-url $ETH_RPC_URL -vv
+```
+
+It prints the mined hook address and salt and the amounts at each step, and it reverts if a check fails: the hook address flags, a paid swap, a non-zero redemption, zero shares and an empty vault at the end, and a funder that gets back at least the deposit. The same function runs as a test, `test/ReserveMarketScript.fork.t.sol`.
+
+Deploy to a local fork node, which uses anvil's built-in test account and never a real key:
+
+```
+anvil --fork-url $ETH_RPC_URL --port 8545 &
+forge script script/ReserveMarket.s.sol --sig "run()" \
+  --rpc-url http://127.0.0.1:8545 --broadcast --unlocked \
+  --sender 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266 -vv
+```
+
+`run()` deploys through the CREATE2 proxy (`0x4e59b44847b379578588920cA78FbF26c0B4956C`). The broadcaster becomes the vault owner and calls `setHook`. Optional environment variables: `GUARDIAN` and `BOOTSTRAP_FUNDER` (default: the broadcaster), and `BASE_BIPS`, `SLOPE_BIPS`, `MAX_BIPS` (default 10, 90, 200). The values are checked by the same limits as the constructor. Afterwards, `cast call <vault> "hook()(address)"` should return the printed hook address, and the hook address should end in `...c8`.
+
 ## What the tests check
 
 - The hook is etched at an address with the correct flag bits.
@@ -40,13 +64,14 @@ Fork tests pause and unpause the Aave USDC reserve by impersonating Aave's ACL a
 - The limits are enforced exactly at each edge and rejected one unit above: base 10 and 11, slope 500 and 501, base plus slope against max, and the half-inventory cap at exact equality (both directions, with claims in the inventory).
 - Pure curve: the exact integral in each region (linear, at the cap, past level 1, across the knee), rounding up in favour of the reserve, and a fuzz of 1,000 runs showing that a trade split into 2 to 20 parts costs the same as one trade within one unit per part. The cases that used to show 4.0 and 8.10 bips against a numerical path estimate now match it to 0 units.
 - Split-order comparison grid (`test/SplitBound.fork.t.sol`): one order against 2, 5, 17 and 33 parts with exactly equal total input, both directions, three starting compositions, 16 curve configurations (base 0 and 10, slope 0, 100, 250 and 500, with a cap that is never reached and with a cap a third of the way up the slope) and three sizes (10,001 units, 40% of the cap, the cap). It asserts a regression bound, not a guaranteed bound.
+- The deployment script's `simulate()` runs as a test: the mined address has exactly the required flags, the vault points at the hook, the swap pays less than the StataToken's USDC value but more than 99%, and the vault ends empty with the funder holding at least the deposit.
 - Vault value never decreases from trading alone, and the gain is at most the spread cap (fuzzed).
 - Unauthorised callbacks and admin calls revert. Paused vault, exposure limit, trade size limit, exact-output, wrong pool and empty inventory are rejected.
 - Curve spread is bounded and monotonic (fuzzed).
 
 ## Not yet implemented
 
-- No deployment script, no mainnet deployment, no audit.
+- No mainnet deployment and no audit. The deployment script is only exercised on a fork or a local fork node. It has no contract verification, no multisig or timelock handling, and no ownership transfer: the broadcaster stays the owner.
 - Exact-output swaps are rejected.
 - One pair and one chain only. No multi-pool support.
 - Pricing uses the StataToken exchange rate only. There is no external oracle, no check that the Aave USDC reserve is healthy, and no handling of a USDC depeg.
