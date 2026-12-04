@@ -1,0 +1,53 @@
+# Kelvotem Reserve Market
+
+A prototype Uniswap v4 hook that lets a holder of the Aave V3 USDC StataToken (`waEthUSDC`) sell it for USDC from a prefunded reserve when direct redemption through Aave is constrained, for example when the Aave USDC reserve is paused or has no free liquidity.
+
+Scope of this prototype: Ethereum mainnet fork only, one pair (StataToken / USDC), exact-input swaps only. It uses the live Aave USDC StataToken and the live v4 PoolManager. Nothing is deployed to mainnet and no keys are involved.
+
+## How it works
+
+- `src/ReserveHook.sol`: a v4 hook with `beforeSwap`, `afterSwap` and `beforeSwapReturnDelta`. It takes the full exact-input amount through its before-swap delta and pays the output from the vault, so the pool needs no liquidity. `afterSwap` reverts if vault value fell or if StataToken exposure rose above the limit.
+- `src/InventoryCurve.sol`: a pure library. The price is the StataToken exchange rate less a spread between `baseBips` and `maxBips`. The spread when the reserve buys StataToken rises with its StataToken share. When the reserve sells StataToken it falls with that share.
+- `src/ReserveVault.sol`: holds the USDC and StataToken. Deposits are accepted only while the vault has no shares. LPs withdraw a proportional mix of both tokens. `redeemAvailable()` redeems StataToken through Aave up to `maxRedeem`. A guardian can pause trading. The owner sets exposure and trade-size limits.
+
+Swap input arrives at the vault as ERC-6909 claims on the PoolManager, because the swapper's tokens are not in the manager while the hook runs. `settleClaims()`, `withdraw()` and `redeemAvailable()` turn claims into tokens, and a swap that pays out of claims redeems them inline.
+
+## Run the fork tests
+
+Requires Foundry and an Ethereum mainnet RPC URL. A free public endpoint works, and it follows the latest block. An archive endpoint is only needed if you want to pin a block.
+
+```
+git clone --recurse-submodules <this repo>
+cd kelvotem-reserve-market
+forge build
+forge test --fork-url https://ethereum-rpc.publicnode.com
+```
+
+The fork tests fail in `setUp` with a clear message if the fork is missing. The curve tests do not need an RPC.
+
+Fork tests pause and unpause the Aave USDC reserve by impersonating Aave's ACL admin. This only changes the local fork.
+
+## What the tests check
+
+- The hook is etched at an address with the correct flag bits.
+- A supplier sells StataToken for USDC while Aave redemption reverts.
+- After the reserve is unpaused, the vault redeems and its USDC goes up.
+- An LP withdraws a proportional mix of both tokens.
+- Vault value never decreases from trading alone, and the gain is at most the spread cap (fuzzed).
+- Unauthorised callbacks and admin calls revert. Paused vault, exposure limit, trade size limit, exact-output, wrong pool and empty inventory are rejected.
+- Curve spread is bounded and monotonic (fuzzed).
+
+## Not yet implemented
+
+- No deployment script, no mainnet deployment, no audit.
+- Exact-output swaps are rejected.
+- One pair and one chain only. No multi-pool support.
+- Pricing uses the StataToken exchange rate only. There is no external oracle, no check that the Aave USDC reserve is healthy, and no handling of a USDC depeg.
+- Vault value is measured at the StataToken exchange rate, so unredeemable StataToken is counted at full value.
+- No deposits after the first one. The vault has no way to add liquidity without emptying it.
+- LP shares are plain balances, not a transferable token. No withdrawal fee or queue.
+- The guardian and owner are single addresses with no timelock or multisig. The hook address is set once and cannot change.
+- The hook stores per-swap state in storage and relies on the PoolManager lock for isolation. Gas has not been optimised.
+- Fork tests follow the latest block, so results can change if Aave or StataToken state changes. They are not pinned.
+- No invariant test with multi-step handlers, only a one-trade fuzz.
+- Rounding in favour of the vault is assumed from the arithmetic and covered only by the fuzz above.

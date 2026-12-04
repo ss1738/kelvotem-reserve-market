@@ -1,0 +1,322 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.26;
+
+import {Test} from "forge-std/Test.sol";
+import {ERC20} from "solmate/src/tokens/ERC20.sol";
+import {Hooks} from "@uniswap/v4-core/src/libraries/Hooks.sol";
+import {TickMath} from "@uniswap/v4-core/src/libraries/TickMath.sol";
+import {CustomRevert} from "@uniswap/v4-core/src/libraries/CustomRevert.sol";
+import {IHooks} from "@uniswap/v4-core/src/interfaces/IHooks.sol";
+import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
+import {PoolKey} from "@uniswap/v4-core/src/types/PoolKey.sol";
+import {Currency, CurrencyLibrary} from "@uniswap/v4-core/src/types/Currency.sol";
+import {BalanceDelta} from "@uniswap/v4-core/src/types/BalanceDelta.sol";
+import {SwapParams} from "@uniswap/v4-core/src/types/PoolOperation.sol";
+import {PoolSwapTest} from "@uniswap/v4-core/src/test/PoolSwapTest.sol";
+import {ImmutableState} from "@uniswap/v4-periphery/src/base/ImmutableState.sol";
+import {InventoryCurve} from "../src/InventoryCurve.sol";
+import {ReserveVault} from "../src/ReserveVault.sol";
+import {ReserveHook} from "../src/ReserveHook.sol";
+import {IStataToken} from "../src/interfaces/IStataToken.sol";
+
+interface IAddressesProvider {
+    function getPoolConfigurator() external view returns (address);
+    function getACLManager() external view returns (address);
+    function getACLAdmin() external view returns (address);
+}
+
+interface IACLManager {
+    function addEmergencyAdmin(address admin) external;
+}
+
+interface IPoolConfigurator {
+    function setReservePause(address asset, bool paused) external;
+    function setReservePause(address asset, bool paused, uint40 gracePeriod) external;
+}
+
+interface IStataDeposit {
+    function deposit(uint256 assets, address receiver) external returns (uint256 shares);
+}
+
+/// Run with `forge test --fork-url $ETH_RPC_URL`. Uses the real Aave USDC StataToken and
+/// the real v4 PoolManager on Ethereum; only the vault, hook and test router are deployed.
+contract ReserveMarketForkTest is Test {
+    using CurrencyLibrary for Currency;
+
+    address constant USDC = 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48;
+    address constant STATA = 0xD4fa2D31b7968E448877f69A96DE69f5de8cD23E;
+    address constant WETH = 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2;
+    address constant POOL_MANAGER = 0x000000000004444c5dc75cB358380D2e3dE08A90;
+    address constant ADDRESSES_PROVIDER = 0x2f39d218133AFaB8F2B819B1066c7E434Ad94E9e;
+
+    uint160 constant FLAGS = Hooks.BEFORE_SWAP_FLAG | Hooks.AFTER_SWAP_FLAG | Hooks.BEFORE_SWAP_RETURNS_DELTA_FLAG;
+    uint256 constant LP_DEPOSIT = 1_000_000e6;
+    uint256 constant SUPPLY = 100_000e6;
+    uint16 constant BASE = 10;
+    uint16 constant SLOPE = 90;
+    uint16 constant MAX = 200;
+
+    IPoolManager manager = IPoolManager(POOL_MANAGER);
+    PoolSwapTest router;
+    ReserveVault vault;
+    ReserveHook hook;
+    PoolKey key;
+    address guardian = makeAddr("guardian");
+    address lp = makeAddr("lp");
+    address supplier = makeAddr("supplier");
+    uint256 supplierShares;
+
+    function setUp() public {
+        require(USDC.code.length > 0, "run with --fork-url pointing at Ethereum mainnet");
+        vault = new ReserveVault(USDC, STATA, manager, address(this), guardian);
+        address hookAddr = address(FLAGS | (uint160(0x4444) << 144));
+        deployCodeTo(
+            "ReserveHook.sol:ReserveHook",
+            abi.encode(manager, vault, USDC, STATA, InventoryCurve.Params(BASE, SLOPE, MAX)),
+            hookAddr
+        );
+        hook = ReserveHook(hookAddr);
+        vault.setHook(hookAddr);
+
+        key = PoolKey(Currency.wrap(USDC), Currency.wrap(STATA), 0, 1, IHooks(hookAddr));
+        manager.initialize(key, 79228162514264337593543950336);
+        router = new PoolSwapTest(manager);
+
+        deal(USDC, lp, LP_DEPOSIT);
+        vm.startPrank(lp);
+        ERC20(USDC).approve(address(vault), type(uint256).max);
+        vault.deposit(LP_DEPOSIT, lp);
+        vm.stopPrank();
+
+        // The supplier wraps USDC into StataToken, which supplies it to Aave.
+        deal(USDC, supplier, SUPPLY + 100_000e6);
+        vm.startPrank(supplier);
+        ERC20(USDC).approve(STATA, type(uint256).max);
+        supplierShares = IStataDeposit(STATA).deposit(SUPPLY, supplier);
+        ERC20(USDC).approve(address(router), type(uint256).max);
+        ERC20(STATA).approve(address(router), type(uint256).max);
+        vm.stopPrank();
+    }
+
+    function test_supplierSellsStataWhileAaveRedemptionFails() public {
+        _setUsdcReservePaused(true);
+        assertEq(IStataToken(STATA).maxRedeem(supplier), 0, "Aave allows no redemption");
+        vm.prank(supplier);
+        vm.expectRevert();
+        IStataToken(STATA).redeem(supplierShares, supplier, supplier);
+
+        uint256 amountIn = 40_000e6;
+        uint256 mid = IStataToken(STATA).convertToAssets(amountIn);
+        uint256 expected = _expectedOut(true, amountIn);
+        uint256 before_ = ERC20(USDC).balanceOf(supplier);
+        uint256 navBefore = vault.nav();
+
+        _sell(amountIn);
+
+        uint256 received = ERC20(USDC).balanceOf(supplier) - before_;
+        assertEq(received, expected);
+        assertLt(received, mid, "the reserve charges a spread");
+        assertGe(received, mid * (10_000 - MAX) / 10_000, "the spread is capped");
+        assertGe(vault.nav(), navBefore);
+
+        // The input sits as claims until settled. The hook itself holds nothing.
+        (, uint256 stataLiquid) = vault.liquid();
+        assertEq(stataLiquid, 0);
+        assertEq(manager.balanceOf(address(vault), Currency.wrap(STATA).toId()), amountIn);
+        assertEq(ERC20(USDC).balanceOf(address(hook)) + ERC20(STATA).balanceOf(address(hook)), 0);
+    }
+
+    function test_redeemReplenishesUsdcWhenLiquidityReturns() public {
+        _setUsdcReservePaused(true);
+        uint256 amountIn = 40_000e6;
+        _sell(amountIn);
+
+        assertEq(vault.redeemAvailable(), 0, "nothing redeems while Aave is constrained");
+        (uint256 usdcMid, uint256 stataMid) = vault.liquid();
+        assertEq(stataMid, amountIn, "claims were settled into tokens");
+
+        _setUsdcReservePaused(false);
+        uint256 navBefore = vault.nav();
+        uint256 assets = vault.redeemAvailable();
+
+        (uint256 usdcAfter, uint256 stataAfter) = vault.liquid();
+        assertGt(assets, 0);
+        assertEq(stataAfter, 0);
+        assertEq(usdcAfter, usdcMid + assets);
+        assertApproxEqAbs(vault.nav(), navBefore, 2);
+    }
+
+    function test_lpWithdrawsProportionalMix() public {
+        _sell(40_000e6);
+        vault.settleClaims();
+        (uint256 usdcBal, uint256 stataBal) = vault.liquid();
+        uint256 half = vault.shares(lp) / 2;
+        uint256 total = vault.totalShares();
+
+        vm.prank(lp);
+        (uint256 usdcOut, uint256 stataOut) = vault.withdraw(half, lp);
+
+        assertEq(usdcOut, usdcBal * half / total);
+        assertEq(stataOut, stataBal * half / total);
+        assertGt(usdcOut, 0);
+        assertGt(stataOut, 0);
+        assertEq(ERC20(STATA).balanceOf(lp), stataOut);
+
+        uint256 rest = vault.shares(lp);
+        vm.prank(lp);
+        vault.withdraw(rest, lp);
+        assertEq(vault.totalShares(), 0);
+    }
+
+    function test_depositOnlyWhenEmpty() public {
+        address other = makeAddr("other");
+        deal(USDC, other, 1_000e6);
+        vm.startPrank(other);
+        ERC20(USDC).approve(address(vault), type(uint256).max);
+        vm.expectRevert(ReserveVault.NotEmpty.selector);
+        vault.deposit(1_000e6, other);
+        vm.stopPrank();
+
+        uint256 lpShares = vault.shares(lp);
+        vm.prank(lp);
+        vault.withdraw(lpShares, lp);
+
+        vm.prank(other);
+        vault.deposit(1_000e6, other);
+        assertEq(vault.shares(other), 1_000e6);
+    }
+
+    function testFuzz_navNeverDecreasesFromTrading(uint256 amount, bool reserveBuysStata) public {
+        _sell(30_000e6);
+        uint256 navBefore = vault.nav();
+        uint256 tradeValue;
+        if (reserveBuysStata) {
+            amount = bound(amount, 1e3, supplierShares - 30_000e6);
+            tradeValue = IStataToken(STATA).convertToAssets(amount);
+            _sell(amount);
+        } else {
+            amount = bound(amount, 1e3, 30_000e6);
+            tradeValue = amount;
+            _buy(amount);
+        }
+        uint256 navAfter = vault.nav();
+        assertGe(navAfter, navBefore, "trading never lowers vault value");
+        assertLe(navAfter, navBefore + tradeValue * MAX / 10_000 + 2, "the gain is at most the spread cap");
+    }
+
+    function test_unauthorisedCallbacksRevert() public {
+        SwapParams memory params = SwapParams(true, -1, 0);
+        vm.expectRevert(ImmutableState.NotPoolManager.selector);
+        hook.beforeSwap(address(this), key, params, "");
+        vm.expectRevert(ImmutableState.NotPoolManager.selector);
+        hook.afterSwap(address(this), key, params, BalanceDelta.wrap(0), "");
+
+        vm.expectRevert(ReserveVault.Unauthorised.selector);
+        vault.payOut(USDC, POOL_MANAGER, 1);
+        vm.expectRevert(ReserveVault.Unauthorised.selector);
+        vault.unlockCallback("");
+        vm.expectRevert(ReserveVault.Unauthorised.selector);
+        vault.setPaused(true);
+        vm.expectRevert(ReserveVault.HookAlreadySet.selector);
+        vault.setHook(address(1));
+
+        vm.startPrank(makeAddr("stranger"));
+        vm.expectRevert(ReserveVault.Unauthorised.selector);
+        vault.setLimits(1, 1);
+        vm.expectRevert(ReserveVault.Unauthorised.selector);
+        vault.setGuardian(address(1));
+        vm.stopPrank();
+    }
+
+    function test_pausedVaultRejectsSwaps() public {
+        vm.prank(guardian);
+        vault.setPaused(true);
+        vm.expectRevert(_wrapped(IHooks.beforeSwap.selector, ReserveHook.Paused.selector));
+        _sell(1_000e6);
+
+        vm.prank(guardian);
+        vault.setPaused(false);
+        _sell(1_000e6);
+    }
+
+    function test_exposureLimitRejectsSwaps() public {
+        vault.setLimits(100, 1_000_000e6);
+        vm.expectRevert(_wrapped(IHooks.afterSwap.selector, ReserveHook.ExposureExceeded.selector));
+        _sell(40_000e6);
+
+        vault.setLimits(10_000, 1_000e6);
+        vm.expectRevert(_wrapped(IHooks.beforeSwap.selector, ReserveHook.TradeTooLarge.selector));
+        _sell(40_000e6);
+    }
+
+    function test_rejectsExactOutputAndForeignPools() public {
+        vm.prank(supplier);
+        vm.expectRevert(_wrapped(IHooks.beforeSwap.selector, ReserveHook.ExactOutputUnsupported.selector));
+        router.swap(key, SwapParams(false, 1_000e6, TickMath.MAX_SQRT_PRICE - 1), _settings(), "");
+
+        PoolKey memory foreign = PoolKey(Currency.wrap(USDC), Currency.wrap(WETH), 0, 1, IHooks(address(hook)));
+        manager.initialize(foreign, 79228162514264337593543950336);
+        vm.prank(supplier);
+        vm.expectRevert(_wrapped(IHooks.beforeSwap.selector, ReserveHook.WrongPool.selector));
+        router.swap(foreign, SwapParams(true, -1_000e6, TickMath.MIN_SQRT_PRICE + 1), _settings(), "");
+    }
+
+    function test_insufficientInventoryRejectsBuy() public {
+        // The vault holds no StataToken until someone sells it some.
+        vm.prank(supplier);
+        vm.expectRevert(_wrapped(IHooks.beforeSwap.selector, ReserveHook.InsufficientInventory.selector));
+        router.swap(key, SwapParams(true, -10_000e6, TickMath.MIN_SQRT_PRICE + 1), _settings(), "");
+    }
+
+    // Helpers
+
+    function _sell(uint256 stataIn) internal {
+        vm.prank(supplier);
+        router.swap(key, SwapParams(false, -int256(stataIn), TickMath.MAX_SQRT_PRICE - 1), _settings(), "");
+    }
+
+    function _buy(uint256 usdcIn) internal {
+        vm.prank(supplier);
+        router.swap(key, SwapParams(true, -int256(usdcIn), TickMath.MIN_SQRT_PRICE + 1), _settings(), "");
+    }
+
+    function _settings() internal pure returns (PoolSwapTest.TestSettings memory) {
+        return PoolSwapTest.TestSettings({takeClaims: false, settleUsingBurn: false});
+    }
+
+    /// The payout the curve gives for the vault's current inventory.
+    function _expectedOut(bool reserveBuysStata, uint256 amountIn) internal view returns (uint256) {
+        (uint256 usdcTotal, uint256 stataTotal) = vault.inventory();
+        uint256 share = InventoryCurve.stataShareBips(IStataToken(STATA).convertToAssets(stataTotal), usdcTotal);
+        uint256 mid = reserveBuysStata
+            ? IStataToken(STATA).convertToAssets(amountIn)
+            : IStataToken(STATA).convertToShares(amountIn);
+        uint256 spread = InventoryCurve.spreadBips(InventoryCurve.Params(BASE, SLOPE, MAX), share, reserveBuysStata);
+        return InventoryCurve.applySpread(mid, spread);
+    }
+
+    /// Pauses the Aave USDC reserve, which stops StataToken redemptions, as Aave's emergency admin would.
+    function _setUsdcReservePaused(bool paused) internal {
+        IAddressesProvider provider = IAddressesProvider(ADDRESSES_PROVIDER);
+        address aclAdmin = provider.getACLAdmin();
+        IACLManager acl = IACLManager(provider.getACLManager());
+        IPoolConfigurator configurator = IPoolConfigurator(provider.getPoolConfigurator());
+        vm.prank(aclAdmin);
+        acl.addEmergencyAdmin(address(this));
+        try configurator.setReservePause(USDC, paused) {}
+        catch {
+            configurator.setReservePause(USDC, paused, 0);
+        }
+    }
+
+    /// The PoolManager wraps a reverting hook callback in WrappedError.
+    function _wrapped(bytes4 callbackSelector, bytes4 reason) internal view returns (bytes memory) {
+        return abi.encodeWithSelector(
+            CustomRevert.WrappedError.selector,
+            address(hook),
+            callbackSelector,
+            abi.encodePacked(reason),
+            abi.encodeWithSelector(Hooks.HookCallFailed.selector)
+        );
+    }
+}

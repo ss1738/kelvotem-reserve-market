@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.26;
+
+import {Hooks} from "@uniswap/v4-core/src/libraries/Hooks.sol";
+import {IHooks} from "@uniswap/v4-core/src/interfaces/IHooks.sol";
+import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
+import {PoolKey} from "@uniswap/v4-core/src/types/PoolKey.sol";
+import {Currency, CurrencyLibrary} from "@uniswap/v4-core/src/types/Currency.sol";
+import {BalanceDelta} from "@uniswap/v4-core/src/types/BalanceDelta.sol";
+import {BeforeSwapDelta, toBeforeSwapDelta} from "@uniswap/v4-core/src/types/BeforeSwapDelta.sol";
+import {SwapParams} from "@uniswap/v4-core/src/types/PoolOperation.sol";
+import {BaseHook} from "@uniswap/v4-hooks/base/BaseHook.sol";
+import {InventoryCurve} from "./InventoryCurve.sol";
+import {ReserveVault} from "./ReserveVault.sol";
+import {IStataToken} from "./interfaces/IStataToken.sol";
+
+/// Trades exact-input swaps of USDC and StataToken against the vault's inventory instead
+/// of pool liquidity. The hook takes the whole swap amount through its before-swap delta,
+/// so the pool itself needs no liquidity. Pool key: currency0 = USDC, currency1 = StataToken.
+contract ReserveHook is BaseHook {
+    using CurrencyLibrary for Currency;
+
+    ReserveVault public immutable vault;
+    address public immutable usdc;
+    address public immutable stata;
+    uint16 public immutable baseBips;
+    uint16 public immutable slopeBips;
+    uint16 public immutable maxBips;
+
+    // Recorded before a swap so afterSwap can check the result. Only meaningful inside one swap.
+    uint256 internal _navBefore;
+    uint256 internal _shareBefore;
+
+    error Paused();
+    error WrongPool();
+    error ExactOutputUnsupported();
+    error AmountTooLarge();
+    error TradeTooLarge();
+    error InsufficientInventory();
+    error ExposureExceeded();
+    error NavDecreased();
+
+    constructor(
+        IPoolManager manager,
+        ReserveVault vault_,
+        address usdc_,
+        address stata_,
+        InventoryCurve.Params memory p
+    ) BaseHook(manager) {
+        InventoryCurve.validate(p);
+        vault = vault_;
+        usdc = usdc_;
+        stata = stata_;
+        baseBips = p.baseBips;
+        slopeBips = p.slopeBips;
+        maxBips = p.maxBips;
+    }
+
+    function getHookPermissions() public pure override returns (Hooks.Permissions memory p) {
+        p.beforeSwap = true;
+        p.afterSwap = true;
+        p.beforeSwapReturnDelta = true;
+    }
+
+    function _beforeSwap(address, PoolKey calldata key, SwapParams calldata params, bytes calldata)
+        internal
+        override
+        returns (bytes4, BeforeSwapDelta, uint24)
+    {
+        if (vault.paused()) revert Paused();
+        if (Currency.unwrap(key.currency0) != usdc || Currency.unwrap(key.currency1) != stata) revert WrongPool();
+        if (params.amountSpecified >= 0) revert ExactOutputUnsupported();
+        uint256 amountIn = uint256(-params.amountSpecified);
+        if (amountIn > uint256(uint128(type(int128).max))) revert AmountTooLarge();
+
+        bool reserveBuysStata = !params.zeroForOne;
+        uint256 share = _recordState();
+        (Currency inCurrency, Currency outCurrency) =
+            reserveBuysStata ? (key.currency1, key.currency0) : (key.currency0, key.currency1);
+
+        uint256 mid = reserveBuysStata
+            ? IStataToken(stata).convertToAssets(amountIn)
+            : IStataToken(stata).convertToShares(amountIn);
+        if ((reserveBuysStata ? mid : amountIn) > vault.maxTradeUsdc()) revert TradeTooLarge();
+
+        InventoryCurve.Params memory curve = InventoryCurve.Params(baseBips, slopeBips, maxBips);
+        uint256 amountOut = InventoryCurve.applySpread(mid, InventoryCurve.spreadBips(curve, share, reserveBuysStata));
+        (uint256 usdcTotal, uint256 stataTotal) = vault.inventory();
+        if (amountOut > (reserveBuysStata ? usdcTotal : stataTotal)) revert InsufficientInventory();
+
+        // The input is recorded as claims for the vault. The output is paid from its tokens.
+        poolManager.mint(address(vault), inCurrency.toId(), amountIn);
+        vault.release(Currency.unwrap(outCurrency), amountOut);
+        poolManager.sync(outCurrency);
+        vault.payOut(Currency.unwrap(outCurrency), address(poolManager), amountOut);
+        poolManager.settle();
+
+        return
+            (IHooks.beforeSwap.selector, toBeforeSwapDelta(int128(uint128(amountIn)), -int128(uint128(amountOut))), 0);
+    }
+
+    function _afterSwap(address, PoolKey calldata, SwapParams calldata, BalanceDelta, bytes calldata)
+        internal
+        view
+        override
+        returns (bytes4, int128)
+    {
+        (uint256 usdcTotal, uint256 stataTotal) = vault.inventory();
+        uint256 stataValue = IStataToken(stata).convertToAssets(stataTotal);
+        if (usdcTotal + stataValue < _navBefore) revert NavDecreased();
+
+        // A swap may reduce exposure that is already above the limit, but not raise it.
+        uint256 share = InventoryCurve.stataShareBips(stataValue, usdcTotal);
+        if (share > vault.maxStataShareBips() && share > _shareBefore) revert ExposureExceeded();
+        return (IHooks.afterSwap.selector, 0);
+    }
+
+    function _recordState() internal returns (uint256 share) {
+        (uint256 usdcTotal, uint256 stataTotal) = vault.inventory();
+        uint256 stataValue = IStataToken(stata).convertToAssets(stataTotal);
+        share = InventoryCurve.stataShareBips(stataValue, usdcTotal);
+        _navBefore = usdcTotal + stataValue;
+        _shareBefore = share;
+    }
+}

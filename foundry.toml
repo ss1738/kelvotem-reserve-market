@@ -1,0 +1,19 @@
+[profile.default]
+src = "src"
+test = "test"
+libs = ["lib"]
+solc = "0.8.26"
+evm_version = "cancun"
+via_ir = true
+optimizer_runs = 200
+bytecode_hash = "none"
+remappings = [
+    "@uniswap/v4-core/=lib/v4-core/",
+    "@uniswap/v4-periphery/=lib/v4-periphery/",
+    "@uniswap/v4-hooks/=lib/v4-hooks-public/src/",
+    "forge-std/=lib/v4-core/lib/forge-std/src/",
+    "solmate/=lib/v4-core/lib/solmate/",
+]
+
+[fuzz]
+runs = 32
