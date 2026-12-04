@@ -60,8 +60,11 @@ library InventoryCurve {
     /// `value / capital`, and the cost is the integral of `marginalSpreadWad` over that move.
     /// The integral is closed-form: the spread rises linearly from `base` and stays flat once it
     /// reaches the cap or level 1. Every division inside rounds up when it is inexact, so no
-    /// fractional area is lost, and an exact result is not rounded up. The result can exceed the
-    /// exact integral by up to one extra unit.
+    /// fractional area is lost. The result is never below the exact integral rounded up. In the
+    /// tested domain (capital up to 1e15) it is at most one unit above it, and in the sampled cases
+    /// that extra unit appeared only where the exact cost is a whole number and the capital does not
+    /// divide the level evenly (for example base 10, slope 0, capital 3, value 1000: exact 1, result 2).
+    /// Each rounding step can add about capital / 1e18 units, so the margin grows with larger capital.
     function spreadCost(Params memory p, uint256 inventory, uint256 capital, uint256 value)
         internal
         pure
