@@ -48,6 +48,19 @@ contract InventoryCurveTest is Test {
         this.validate(InventoryCurve.Params(0, 0, 10_000));
     }
 
+    function test_tradeShareIsBetweenBeforeAndAfter() public pure {
+        // Reserve buys: share rises from 10% towards 30%, so the priced share is 20%.
+        assertEq(InventoryCurve.tradeShareBips(100e6, 900e6, 200e6, true), 2_000);
+        // Reserve sells: share falls from 50% towards 0%, so the priced share is 25%.
+        assertEq(InventoryCurve.tradeShareBips(500e6, 500e6, 900e6, false), 2_500);
+        assertEq(InventoryCurve.tradeShareBips(0, 0, 1e6, true), 0);
+    }
+
+    function testFuzz_tradeShareIsBounded(uint128 stataValue, uint128 usdc, uint128 value, bool buys) public pure {
+        uint256 share = InventoryCurve.tradeShareBips(stataValue, usdc, value, buys);
+        assertLe(share, 10_000);
+    }
+
     function validate(InventoryCurve.Params memory p) external pure {
         InventoryCurve.validate(p);
     }

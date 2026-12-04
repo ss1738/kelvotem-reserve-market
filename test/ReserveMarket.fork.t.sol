@@ -263,6 +263,55 @@ contract ReserveMarketForkTest is Test {
         prodRouter.unlockCallback("");
     }
 
+    /// USDC received for selling `total` StataToken in `parts` equal sales, then the state is rolled back.
+    function _usdcForSales(uint256 total, uint256 parts) internal returns (uint256 received) {
+        uint256 snap = vm.snapshotState();
+        uint256 before_ = ERC20(USDC).balanceOf(supplier);
+        for (uint256 i; i < parts; ++i) {
+            _sell(total / parts);
+        }
+        received = ERC20(USDC).balanceOf(supplier) - before_;
+        vm.revertToState(snap);
+    }
+
+    function test_largeSaleGetsNoMoreThanSplitSales() public {
+        uint256 total = 80_000e6;
+        uint256 large = _usdcForSales(total, 1);
+        uint256 split4 = _usdcForSales(total, 4);
+        uint256 split16 = _usdcForSales(total, 16);
+        emit log_named_uint("large", large);
+        emit log_named_uint("split x4", split4);
+        emit log_named_uint("split x16", split16);
+
+        // Within rounding and the small drift of vault value from earlier spreads: 0.5 bip of the trade.
+        uint256 tolerance = large / 20_000;
+        assertLe(large, split4 + tolerance, "large order cheaper than 4 splits");
+        assertLe(large, split16 + tolerance, "large order cheaper than 16 splits");
+        assertLe(split16, large + tolerance, "splitting is not meaningfully dearer either");
+    }
+
+    function test_largePurchaseGetsNoMoreThanSplitPurchases() public {
+        _sell(80_000e6);
+        uint256 total = 40_000e6;
+        uint256 large = _stataForPurchases(total, 1);
+        uint256 split8 = _stataForPurchases(total, 8);
+        emit log_named_uint("large", large);
+        emit log_named_uint("split x8", split8);
+        uint256 tolerance = large / 20_000;
+        assertLe(large, split8 + tolerance, "large order cheaper than splits");
+        assertLe(split8, large + tolerance, "splitting is not meaningfully dearer either");
+    }
+
+    function _stataForPurchases(uint256 totalUsdc, uint256 parts) internal returns (uint256 received) {
+        uint256 snap = vm.snapshotState();
+        uint256 before_ = ERC20(STATA).balanceOf(supplier);
+        for (uint256 i; i < parts; ++i) {
+            _buy(totalUsdc / parts);
+        }
+        received = ERC20(STATA).balanceOf(supplier) - before_;
+        vm.revertToState(snap);
+    }
+
     function testFuzz_navNeverDecreasesFromTrading(uint256 amount, bool reserveBuysStata) public {
         _sell(30_000e6);
         uint256 navBefore = vault.nav();
@@ -364,10 +413,13 @@ contract ReserveMarketForkTest is Test {
     /// The payout the curve gives for the vault's current inventory.
     function _expectedOut(bool reserveBuysStata, uint256 amountIn) internal view returns (uint256) {
         (uint256 usdcTotal, uint256 stataTotal) = vault.inventory();
-        uint256 share = InventoryCurve.stataShareBips(IStataToken(STATA).convertToAssets(stataTotal), usdcTotal);
+        uint256 stataValue = IStataToken(STATA).convertToAssets(stataTotal);
         uint256 mid = reserveBuysStata
             ? IStataToken(STATA).convertToAssets(amountIn)
             : IStataToken(STATA).convertToShares(amountIn);
+        // The trade is priced at the average share before and after it.
+        uint256 share =
+            InventoryCurve.tradeShareBips(stataValue, usdcTotal, reserveBuysStata ? mid : amountIn, reserveBuysStata);
         uint256 spread = InventoryCurve.spreadBips(InventoryCurve.Params(BASE, SLOPE, MAX), share, reserveBuysStata);
         return InventoryCurve.applySpread(mid, spread);
     }

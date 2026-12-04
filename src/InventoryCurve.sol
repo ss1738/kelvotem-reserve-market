@@ -26,6 +26,21 @@ library InventoryCurve {
         return total == 0 ? 0 : stataValue * BIPS / total;
     }
 
+    /// The StataToken share a trade is priced at: the average of the share before and after
+    /// it, with `value` the trade's size in USDC. The spread is linear in the share, so this
+    /// charges the full path of the trade, and splitting an order cannot lower the cost.
+    function tradeShareBips(uint256 stataValue, uint256 usdc, uint256 value, bool reserveBuysStata)
+        internal
+        pure
+        returns (uint256)
+    {
+        uint256 total = stataValue + usdc;
+        if (total == 0) return 0;
+        uint256 afterValue = reserveBuysStata ? stataValue + value : (value >= stataValue ? 0 : stataValue - value);
+        uint256 afterShare = afterValue >= total ? BIPS : afterValue * BIPS / total;
+        return (stataValue * BIPS / total + afterShare) / 2;
+    }
+
     /// Spread charged on a trade. When the reserve buys StataToken it rises with the
     /// StataToken share. When the reserve sells StataToken it falls with that share.
     /// The result always lies between `baseBips` and `maxBips`.

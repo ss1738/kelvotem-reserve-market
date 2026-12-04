@@ -75,7 +75,7 @@ contract ReserveHook is BaseHook {
         if (amountIn > uint256(uint128(type(int128).max))) revert AmountTooLarge();
 
         bool reserveBuysStata = !params.zeroForOne;
-        uint256 share = _recordState();
+        (uint256 stataValue, uint256 usdcBefore) = _recordState();
         (Currency inCurrency, Currency outCurrency) =
             reserveBuysStata ? (key.currency1, key.currency0) : (key.currency0, key.currency1);
 
@@ -85,6 +85,8 @@ contract ReserveHook is BaseHook {
         if ((reserveBuysStata ? mid : amountIn) > vault.maxTradeUsdc()) revert TradeTooLarge();
 
         InventoryCurve.Params memory curve = InventoryCurve.Params(baseBips, slopeBips, maxBips);
+        uint256 share =
+            InventoryCurve.tradeShareBips(stataValue, usdcBefore, reserveBuysStata ? mid : amountIn, reserveBuysStata);
         uint256 amountOut = InventoryCurve.applySpread(mid, InventoryCurve.spreadBips(curve, share, reserveBuysStata));
         if (amountOut == 0) revert ZeroOutput();
         (uint256 usdcTotal, uint256 stataTotal) = vault.inventory();
@@ -117,11 +119,11 @@ contract ReserveHook is BaseHook {
         return (IHooks.afterSwap.selector, 0);
     }
 
-    function _recordState() internal returns (uint256 share) {
-        (uint256 usdcTotal, uint256 stataTotal) = vault.inventory();
-        uint256 stataValue = IStataToken(stata).convertToAssets(stataTotal);
-        share = InventoryCurve.stataShareBips(stataValue, usdcTotal);
+    function _recordState() internal returns (uint256 stataValue, uint256 usdcTotal) {
+        uint256 stataTotal;
+        (usdcTotal, stataTotal) = vault.inventory();
+        stataValue = IStataToken(stata).convertToAssets(stataTotal);
         _navBefore = usdcTotal + stataValue;
-        _shareBefore = share;
+        _shareBefore = InventoryCurve.stataShareBips(stataValue, usdcTotal);
     }
 }
