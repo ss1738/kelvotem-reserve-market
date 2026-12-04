@@ -60,10 +60,8 @@ contract ReserveMarketScript is Script, StdCheats {
     function run() external returns (Deployment memory d) {
         vm.startBroadcast();
         (, address broadcaster,) = vm.readCallers();
-        InventoryCurve.Params memory p = InventoryCurve.Params(
-            uint16(vm.envOr("BASE_BIPS", uint256(10))),
-            uint16(vm.envOr("SLOPE_BIPS", uint256(90))),
-            uint16(vm.envOr("MAX_BIPS", uint256(200)))
+        InventoryCurve.Params memory p = parseParams(
+            vm.envOr("BASE_BIPS", uint256(10)), vm.envOr("SLOPE_BIPS", uint256(90)), vm.envOr("MAX_BIPS", uint256(200))
         );
         d = _deploy(
             CREATE2_DEPLOYER,
@@ -77,6 +75,22 @@ contract ReserveMarketScript is Script, StdCheats {
         console2.log("hook  ", address(d.hook));
         console2.log("router", address(d.router));
         console2.log("salt  ", uint256(d.salt));
+    }
+
+    error ValueTooLarge(string name, uint256 value);
+
+    /// Narrows raw pricing values to uint16 without wrapping, then applies the curve's own limits.
+    /// A value such as 65536 reverts here instead of silently becoming 0.
+    function parseParams(uint256 baseBips, uint256 slopeBips, uint256 maxBips)
+        public
+        pure
+        returns (InventoryCurve.Params memory p)
+    {
+        if (baseBips > type(uint16).max) revert ValueTooLarge("BASE_BIPS", baseBips);
+        if (slopeBips > type(uint16).max) revert ValueTooLarge("SLOPE_BIPS", slopeBips);
+        if (maxBips > type(uint16).max) revert ValueTooLarge("MAX_BIPS", maxBips);
+        p = InventoryCurve.Params(uint16(baseBips), uint16(slopeBips), uint16(maxBips));
+        InventoryCurve.validate(p);
     }
 
     /// Deploys and runs one cycle on a fork: bootstrap deposit, a swap that sells StataToken for
