@@ -401,6 +401,60 @@ contract ProtocolFeeForkTest is Test {
         );
     }
 
+    // Canonical pool only (O1)
+
+    /// Another key with the same currencies and hook but LP fee 3000 and tick spacing 60 used to reach
+    /// the same vault with its own (zero) protocol fee. It is rejected in both directions.
+    function test_alternativeKey_fee3000_tick60_rejected() public {
+        _assertAlternativeKeyRejected(3000, 60);
+    }
+
+    /// Only the LP fee differs from the canonical key.
+    function test_alternativeKey_feeChanged_rejected() public {
+        _assertAlternativeKeyRejected(3000, 1);
+    }
+
+    /// Only the tick spacing differs from the canonical key.
+    function test_alternativeKey_tickSpacingChanged_rejected() public {
+        _assertAlternativeKeyRejected(0, 60);
+    }
+
+    function _assertAlternativeKeyRejected(uint24 lpFee, int24 tickSpacing) internal {
+        _setFee(key, FEE);
+        PoolKey memory other = PoolKey(Currency.wrap(USDC), Currency.wrap(STATA), lpFee, tickSpacing, IHooks(hookAddr));
+        manager.initialize(other, SQRT_PRICE_1_1);
+        bytes memory err = _wrapped(abi.encodeWithSelector(ReserveHook.WrongPool.selector));
+
+        for (uint256 d; d < 2; ++d) {
+            bytes32 before = _fullStateHash();
+            vm.prank(sup);
+            vm.expectRevert(err);
+            router.swapExactInput(other, d == 1, 10_000e6, 0, recipient, block.timestamp);
+            assertEq(_fullStateHash(), before, "a rejected key changed balances, claims, shares or fees");
+        }
+
+        // The canonical pool still trades and pays its configured fee.
+        for (uint256 d; d < 2; ++d) {
+            bool zeroForOne = d == 1;
+            uint256 gross = _grossOut(zeroForOne, 10_000e6);
+            Observed memory o = _swap(zeroForOne, 10_000e6, 0);
+            _assertCharged(o, 10_000e6, gross, _ceilFee(gross, 1000));
+            assertGt(o.jarGot, 0);
+        }
+    }
+
+    /// `_stateHash` plus the vault's PoolManager claims and the LP's shares, stated explicitly.
+    function _fullStateHash() internal view returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                _stateHash(),
+                manager.balanceOf(address(vault), Currency.wrap(USDC).toId()),
+                manager.balanceOf(address(vault), Currency.wrap(STATA).toId()),
+                vault.shares(lp)
+            )
+        );
+    }
+
     /// A zero fee never looks up a destination, so a missing controller does not block trading.
     function test_zeroFeeNeedsNoDestination() public {
         _setFee(key, 0);

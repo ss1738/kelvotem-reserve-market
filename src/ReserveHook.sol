@@ -33,6 +33,10 @@ contract ReserveHook is BaseHook {
     using StateLibrary for IPoolManager;
     using ProtocolFeeLibrary for uint24;
 
+    /// The one pool this hook serves: (USDC, StataToken, POOL_FEE, POOL_TICK_SPACING, this hook).
+    uint24 public constant POOL_FEE = 0;
+    int24 public constant POOL_TICK_SPACING = 1;
+
     ReserveVault public immutable vault;
     address public immutable usdc;
     address public immutable stata;
@@ -86,7 +90,12 @@ contract ReserveHook is BaseHook {
         returns (bytes4, BeforeSwapDelta, uint24)
     {
         if (vault.paused()) revert Paused();
-        if (Currency.unwrap(key.currency0) != usdc || Currency.unwrap(key.currency1) != stata) revert WrongPool();
+        // Only the canonical key may reach the vault. `key.hooks == this` is guaranteed: the PoolManager
+        // calls the hook named in the key, and BaseHook accepts calls only from the PoolManager.
+        if (
+            Currency.unwrap(key.currency0) != usdc || Currency.unwrap(key.currency1) != stata || key.fee != POOL_FEE
+                || key.tickSpacing != POOL_TICK_SPACING
+        ) revert WrongPool();
         if (params.amountSpecified >= 0) revert ExactOutputUnsupported();
         uint256 amountIn = uint256(-params.amountSpecified);
         if (amountIn > uint256(uint128(type(int128).max))) revert AmountTooLarge();
