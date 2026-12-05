@@ -57,6 +57,7 @@ forge script script/ReserveMarket.s.sol --sig "run()" \
 
 - The hook is etched at an address with the correct flag bits.
 - A supplier sells StataToken for USDC while Aave redemption reverts.
+- Liquidity exhaustion (`test/AaveLiquidityExhaustion.fork.t.sol`): with the Aave USDC reserve active and unpaused, a WETH-backed borrower borrows all free USDC (the test lifts the WETH supply cap and the USDC borrow cap on the fork only). `maxRedeem` is zero and a direct StataToken redemption reverts, but a supplier still sells StataToken to the reserve for USDC. After a partial repayment the vault redeems exactly `maxRedeem`, and after full repayment it redeems the rest and the LP exits whole. Solvency, claim backing and exactly proportional withdrawals are checked after every step.
 - After the reserve is unpaused, the vault redeems and its USDC goes up.
 - An LP withdraws a proportional mix of both tokens.
 - Only the bootstrap funder can deposit, only into an empty vault, and not to the zero address.
