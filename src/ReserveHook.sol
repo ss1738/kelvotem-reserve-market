@@ -9,17 +9,29 @@ import {Currency, CurrencyLibrary} from "@uniswap/v4-core/src/types/Currency.sol
 import {BalanceDelta} from "@uniswap/v4-core/src/types/BalanceDelta.sol";
 import {BeforeSwapDelta, toBeforeSwapDelta} from "@uniswap/v4-core/src/types/BeforeSwapDelta.sol";
 import {SwapParams} from "@uniswap/v4-core/src/types/PoolOperation.sol";
+import {PoolIdLibrary} from "@uniswap/v4-core/src/types/PoolId.sol";
+import {StateLibrary} from "@uniswap/v4-core/src/libraries/StateLibrary.sol";
+import {ProtocolFeeLibrary} from "@uniswap/v4-core/src/libraries/ProtocolFeeLibrary.sol";
+import {SafeCast} from "@uniswap/v4-core/src/libraries/SafeCast.sol";
 import {BaseHook} from "@uniswap/v4-hooks/base/BaseHook.sol";
 import {FixedPointMathLib} from "solmate/src/utils/FixedPointMathLib.sol";
 import {InventoryCurve} from "./InventoryCurve.sol";
 import {ReserveVault} from "./ReserveVault.sol";
 import {IStataToken} from "./interfaces/IStataToken.sol";
 
+/// The PoolManager's protocol fee controller (Uniswap's V4FeeAdapter) names where fees go.
+interface IProtocolFeeAdapter {
+    function TOKEN_JAR() external view returns (address);
+}
+
 /// Trades exact-input swaps of USDC and StataToken against the vault's inventory instead
 /// of pool liquidity. The hook takes the whole swap amount through its before-swap delta,
 /// so the pool itself needs no liquidity. Pool key: currency0 = USDC, currency1 = StataToken.
 contract ReserveHook is BaseHook {
     using CurrencyLibrary for Currency;
+    using PoolIdLibrary for PoolKey;
+    using StateLibrary for IPoolManager;
+    using ProtocolFeeLibrary for uint24;
 
     ReserveVault public immutable vault;
     address public immutable usdc;
@@ -42,6 +54,9 @@ contract ReserveHook is BaseHook {
     error ExposureExceeded();
     error NavDecreased();
     error ZeroOutput();
+    error ProtocolFeeRecipientUnavailable();
+
+    event ProtocolFeesCollected(address indexed recipient, Currency indexed currency, uint256 amount);
 
     constructor(
         IPoolManager manager,
@@ -102,20 +117,48 @@ contract ReserveHook is BaseHook {
             tradeValue
         );
         // `mid` is in output units and `cost` in USDC, so scale the cost by mid / tradeValue.
-        uint256 amountOut = mid - FixedPointMathLib.mulDivUp(mid, cost, tradeValue);
-        if (amountOut == 0) revert ZeroOutput();
+        // Gross output, paid by the vault. The pool's protocol fee for this direction comes out of it,
+        // as in Uniswap's custom-accounting ProtocolFees: on the unspecified (output) side, rounded up.
+        uint256 grossOut = mid - FixedPointMathLib.mulDivUp(mid, cost, tradeValue);
+        (,, uint24 protocolFees,) = poolManager.getSlot0(key.toId());
+        uint256 feeRate = params.zeroForOne ? protocolFees.getZeroForOneFee() : protocolFees.getOneForZeroFee();
+        uint256 protocolFee =
+            feeRate == 0 ? 0 : FixedPointMathLib.mulDivUp(grossOut, feeRate, ProtocolFeeLibrary.PIPS_DENOMINATOR);
+        uint256 netOut = grossOut - protocolFee;
+        if (netOut == 0) revert ZeroOutput();
+        // Checked narrowing before any effect: reverts SafeCastOverflow if netOut >= 2^127.
+        int128 netOutDelta = SafeCast.toInt128(netOut);
         (uint256 usdcTotal, uint256 stataTotal) = vault.inventory();
-        if (amountOut > (reserveBuysStata ? usdcTotal : stataTotal)) revert InsufficientInventory();
+        if (grossOut > (reserveBuysStata ? usdcTotal : stataTotal)) revert InsufficientInventory();
 
-        // The input is recorded as claims for the vault. The output is paid from its tokens.
+        // The input is recorded as claims for the vault. The gross output is paid from its tokens.
         poolManager.mint(address(vault), inCurrency.toId(), amountIn);
-        vault.release(Currency.unwrap(outCurrency), amountOut);
+        vault.release(Currency.unwrap(outCurrency), grossOut);
         poolManager.sync(outCurrency);
-        vault.payOut(Currency.unwrap(outCurrency), address(poolManager), amountOut);
+        vault.payOut(Currency.unwrap(outCurrency), address(poolManager), grossOut);
         poolManager.settle();
+        if (protocolFee != 0) {
+            address jar = _tokenJar();
+            poolManager.take(outCurrency, jar, protocolFee);
+            emit ProtocolFeesCollected(jar, outCurrency, protocolFee);
+        }
 
-        return
-            (IHooks.beforeSwap.selector, toBeforeSwapDelta(int128(uint128(amountIn)), -int128(uint128(amountOut))), 0);
+        // Hook deltas, per currency. Input: -amountIn (mint) + amountIn (returned) = 0.
+        // Output: +grossOut (settle) - protocolFee (take) - netOut (returned) = 0, as grossOut = netOut + protocolFee.
+        // amountIn <= int128.max was checked above; netOutDelta was checked by SafeCast.
+        return (IHooks.beforeSwap.selector, toBeforeSwapDelta(int128(uint128(amountIn)), -netOutDelta), 0);
+    }
+
+    /// The TokenJar of the PoolManager's current fee controller. Reverts rather than waive a
+    /// configured fee when the controller does not name a destination: no code, a reverting or
+    /// malformed TOKEN_JAR() answer, or the zero address all give ProtocolFeeRecipientUnavailable.
+    function _tokenJar() internal view returns (address) {
+        (bool ok, bytes memory data) =
+            poolManager.protocolFeeController().staticcall(abi.encodeCall(IProtocolFeeAdapter.TOKEN_JAR, ()));
+        if (!ok || data.length != 32) revert ProtocolFeeRecipientUnavailable();
+        uint256 word = abi.decode(data, (uint256));
+        if (word == 0 || word > type(uint160).max) revert ProtocolFeeRecipientUnavailable();
+        return address(uint160(word));
     }
 
     function _afterSwap(address, PoolKey calldata, SwapParams calldata, BalanceDelta, bytes calldata)

@@ -23,6 +23,12 @@ interface IAavePoolL {
     function getVirtualUnderlyingBalance(address asset) external view returns (uint128);
 }
 
+/// The StataToken entry point the supplier uses to acquire shares.
+interface IStataDepositL {
+    function deposit(uint256 assets, address receiver) external returns (uint256 shares);
+    function previewDeposit(uint256 assets) external view returns (uint256 shares);
+}
+
 interface IAddressesProviderL {
     function getPool() external view returns (address);
     function getPoolConfigurator() external view returns (address);
@@ -70,6 +76,11 @@ contract AaveLiquidityExhaustionForkTest is Test {
     address sup = makeAddr("supplier");
     address borrower = makeAddr("borrower");
 
+    /// USDC the supplier deposited into the StataToken, and the shares it received.
+    uint256 constant SUPPLIER_DEPOSIT = 500_000e6;
+    uint256 supplierShares;
+
+    /// Observed balance increases of the LP, not the values withdraw() returned.
     uint256 paidUsdc;
     uint256 paidStata;
     uint256 sharesWithdrawn;
@@ -96,9 +107,23 @@ contract AaveLiquidityExhaustionForkTest is Test {
         vault.deposit(DEPOSIT, lp);
         vm.stopPrank();
 
-        deal(STATA, sup, 2_000_000e6);
-        vm.prank(sup);
+        // The supplier gets StataToken the real way: USDC deposited through the StataToken into
+        // Aave, while Aave still has liquidity. Only the USDC is injected.
+        deal(USDC, sup, SUPPLIER_DEPOSIT);
+        uint256 expectedShares = IStataDepositL(STATA).previewDeposit(SUPPLIER_DEPOSIT);
+        uint256 aaveCashBefore = aave.getVirtualUnderlyingBalance(USDC);
+        vm.startPrank(sup);
+        ERC20(USDC).approve(STATA, SUPPLIER_DEPOSIT);
+        supplierShares = IStataDepositL(STATA).deposit(SUPPLIER_DEPOSIT, sup);
         ERC20(STATA).approve(address(router), type(uint256).max);
+        vm.stopPrank();
+        assertEq(ERC20(USDC).balanceOf(sup), 0, "the supplier's whole USDC deposit was taken");
+        assertEq(ERC20(STATA).balanceOf(sup), supplierShares, "the supplier holds exactly the minted shares");
+        assertEq(supplierShares, expectedShares, "minted shares match previewDeposit");
+        assertGt(supplierShares, 0);
+        assertLe(stata.convertToAssets(supplierShares), SUPPLIER_DEPOSIT, "shares are worth no more than paid");
+        assertApproxEqAbs(stata.convertToAssets(supplierShares), SUPPLIER_DEPOSIT, 2, "and at most 2 units less");
+        assertEq(aave.getVirtualUnderlyingBalance(USDC) - aaveCashBefore, SUPPLIER_DEPOSIT, "the USDC reached Aave");
     }
 
     function test_liquidityExhaustion_supplierExitsThroughReserve() public {
@@ -110,6 +135,8 @@ contract AaveLiquidityExhaustionForkTest is Test {
         assertEq(aave.getVirtualUnderlyingBalance(USDC), 0, "Aave has no free USDC");
         emit log_named_uint("fork block", block.number);
         emit log_named_uint("USDC drained from Aave", drained);
+        emit log_named_uint("supplier USDC deposited into StataToken", SUPPLIER_DEPOSIT);
+        emit log_named_uint("supplier StataToken shares received", supplierShares);
 
         // 2. Direct StataToken redemption is blocked although the reserve is active and unpaused.
         assertEq(stata.maxRedeem(sup), 0, "maxRedeem is zero for the supplier");
@@ -129,6 +156,7 @@ contract AaveLiquidityExhaustionForkTest is Test {
         uint256 out = router.swapExactInput(key, false, sellAmount, 0, sup, block.timestamp);
         assertEq(ERC20(USDC).balanceOf(sup) - supUsdc0, out, "the supplier received the quoted USDC");
         assertEq(supStata - ERC20(STATA).balanceOf(sup), sellAmount, "exactly the input was charged");
+        assertEq(supStata, supplierShares, "the supplier sells shares it acquired by deposit");
         assertLt(out, fairValue, "the reserve paid below the exchange rate (spread kept by LPs)");
         assertGt(out, fairValue * 99 / 100, "the spread is under 1 percent");
         _check("sell while drained", v);
@@ -196,6 +224,9 @@ contract AaveLiquidityExhaustionForkTest is Test {
         (uint256 u, uint256 s) = vault.inventory();
         assertEq(u + s, 0, "vault is empty");
         assertEq(sharesWithdrawn, DEPOSIT);
+        // The LP held nothing after its deposit, so its final balances are exactly the observed payouts.
+        assertEq(ERC20(USDC).balanceOf(lp), paidUsdc, "LP USDC balance equals accumulated payouts");
+        assertEq(ERC20(STATA).balanceOf(lp), paidStata, "LP StataToken balance equals accumulated payouts");
         assertGe(paidUsdc + stata.convertToAssets(paidStata), DEPOSIT, "the LP got back at least the deposit");
         emit log_named_uint("LP deposit", DEPOSIT);
         emit log_named_uint("LP received (USDC value)", paidUsdc + stata.convertToAssets(paidStata));
@@ -237,15 +268,28 @@ contract AaveLiquidityExhaustionForkTest is Test {
     // Checks
 
     function _withdrawAndCheck(uint256 amount) internal {
-        vault.settleClaims();
-        (uint256 u, uint256 s) = vault.inventory();
+        // Entitlement computed from raw token and claim balances, not from vault views.
+        uint256 usdcHeld =
+            ERC20(USDC).balanceOf(address(vault)) + manager.balanceOf(address(vault), Currency.wrap(USDC).toId());
+        uint256 stataHeld =
+            ERC20(STATA).balanceOf(address(vault)) + manager.balanceOf(address(vault), Currency.wrap(STATA).toId());
         uint256 total = vault.totalShares();
+        uint256 expectedUsdc = usdcHeld * amount / total;
+        uint256 expectedStata = stataHeld * amount / total;
+
+        uint256 lpUsdcBefore = ERC20(USDC).balanceOf(lp);
+        uint256 lpStataBefore = ERC20(STATA).balanceOf(lp);
         vm.prank(lp);
         (uint256 usdcOut, uint256 stataOut) = vault.withdraw(amount, lp);
-        assertEq(usdcOut, u * amount / total, "USDC withdrawal is exactly proportional");
-        assertEq(stataOut, s * amount / total, "StataToken withdrawal is exactly proportional");
-        paidUsdc += usdcOut;
-        paidStata += stataOut;
+        uint256 gotUsdc = ERC20(USDC).balanceOf(lp) - lpUsdcBefore;
+        uint256 gotStata = ERC20(STATA).balanceOf(lp) - lpStataBefore;
+
+        assertEq(gotUsdc, usdcOut, "LP USDC balance rose by the returned amount");
+        assertEq(gotStata, stataOut, "LP StataToken balance rose by the returned amount");
+        assertEq(gotUsdc, expectedUsdc, "USDC withdrawal is exactly the proportional entitlement");
+        assertEq(gotStata, expectedStata, "StataToken withdrawal is exactly the proportional entitlement");
+        paidUsdc += gotUsdc;
+        paidStata += gotStata;
         sharesWithdrawn += amount;
     }
 
