@@ -199,7 +199,8 @@ External governance powers (not controlled by this project):
   redemption still work (`test_failedLookupRollsBackAndLpCanStillExit`).
 - Fee controller (V4FeeAdapter fee setter and its policy): can set this pool's protocol fee up
   to 1000 pips (0.1%) per direction. The fee reduces what traders receive, not LP value.
-- Aave governance: can pause or freeze the USDC reserve, change caps, and change rates; the
+- Aave governance: can pause the USDC reserve (blocks StataToken redemption and deposit),
+  freeze it (blocks deposit only; redemption still works), change caps, and change rates; the
   tests use the ACL admin to pause the reserve and lift caps on a fork.
 - Circle: can blacklist addresses for USDC. A blacklisted TokenJar would make USDC-output swaps
   with a nonzero fee revert (inferred, not tested).
@@ -208,7 +209,8 @@ External governance powers (not controlled by this project):
 
 | Dependency | Failure | Effect |
 |---|---|---|
-| Aave USDC reserve | paused, frozen, or fully borrowed | StataToken cannot be redeemed; the reserve keeps buying StataToken until `maxStataShareBips`; LPs may be paid partly in StataToken. Tested: `AaveLiquidityExhaustion`, `StatefulAccounting`. |
+| Aave USDC reserve | paused, or fully borrowed | StataToken cannot be redeemed (paused) or only up to the free USDC (borrowed down); the reserve keeps buying StataToken until `maxStataShareBips`; LPs may be paid partly in StataToken. Tested: `AaveLiquidityExhaustion`, `StatefulAccounting`. |
+| Aave USDC reserve | frozen | new StataToken deposits are blocked; redemption is unaffected (measured on a fork, 2026-12-05), so the vault's `redeemAvailable` and holders' direct exits keep working |
 | Aave loss socialised to suppliers | StataToken value falls | inventory valued at the exchange rate falls with it; no oracle or haircut. Not tested. |
 | StataToken exchange rate | used as the only price | no external oracle, no depeg handling |
 | USDC | depeg, blacklist | not handled |
